@@ -1,0 +1,43 @@
+//! MultiCast Studio — estudio de streaming nativo en Rust con multistream y Casterlabs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod browser;
+mod chat;
+mod compositor;
+mod config;
+mod docks;
+mod dxgicap;
+mod obsimport;
+mod output;
+mod procaudio;
+mod selftest;
+mod sources;
+mod state;
+mod stinger;
+
+use eframe::egui;
+
+/// Icono de la ventana y la barra de tareas (el del .exe va en el recurso, ver build.rs).
+fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.into_rgba8());
+    match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("MultiCast Studio")
+            .with_inner_size([1600.0, 960.0])
+            .with_min_inner_size([760.0, 480.0])
+            .with_maximized(std::env::var("MCS_SELFTEST_DIR").is_err())
+            .with_icon(app_icon()),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native("MultiCast Studio", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}

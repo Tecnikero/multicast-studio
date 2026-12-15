@@ -1,0 +1,2879 @@
+//! Interfaz (egui): vista previa editable, escenas, fuentes, destinos, ajustes y controles.
+
+use crate::audio::{self, DeviceInfo, Mixer};
+use crate::config::{DockArea, DockId, DockPlace, LayoutCfg, 
+    AudioKind, AudioSource, BROWSER_AUDIO_ID, CasterlabsConfig, Config, Destination, DockCfg, Encoder, Fader, Item, Platform, SYSTEM_FONTS, Scene, Settings, SourceKind,
+    TextAlign, TextStyle, Transition, new_id,
+};
+use std::collections::HashMap;
+use crate::output::{Kind, Level, OutputHub, OutputManager};
+use crate::sources::{self, CaptureTarget, SourceManager};
+use crate::state::{CompStats, Preview, Shared, SharedRef, TransitionState};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::wgpu;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
+const LIVE: Color32 = Color32::from_rgb(255, 59, 78);
+const OK: Color32 = Color32::from_rgb(46, 204, 113);
+const MUTED: Color32 = Color32::from_rgb(139, 146, 165);
+
+#[derive(Clone, Copy)]
+enum Handle {
+    Move,
+    Resize { left: bool, top: bool, right: bool, bottom: bool },
+}
+
+struct Drag {
+    id: u64,
+    handle: Handle,
+    start: Pos2,
+    orig: (f32, f32, f32, f32),
+}
+
+enum Dialog {
+    AddSource { step: AddStep },
+    Properties { id: u64, name: String, opacity: f32, flip: bool, kind: SourceKind, cams: Vec<String> },
+    Audio { src: AudioSource, is_new: bool, devices: Vec<DeviceInfo> },
+    Destinations(Vec<Destination>),
+    Settings(Box<Settings>),
+    Casterlabs(CasterlabsConfig),
+    ImportObs(Box<ImportState>),
+    RenameScene { id: u64, name: String, is_new: bool },
+    ConfirmStop,
+    Log,
+}
+
+enum AddStep {
+    Pick,
+    Capture { targets: Vec<CaptureTarget>, filter: String },
+    Camera { cams: Vec<String>, res: (u32, u32) },
+    Browser { url: String, size: (u32, u32) },
+}
+
+/// Tamaños típicos de una fuente de navegador.
+const BROWSER_SIZES: [(&str, (u32, u32)); 4] = [("Alertas / widget", (800, 600)), ("Chat vertical", (400, 800)), ("Pantalla completa", (1920, 1080)), ("Barra inferior", (1920, 200))];
+
+/// Estado del diálogo de importación desde OBS.
+pub struct ImportState {
+    inst: crate::obsimport::ObsInstall,
+    coll: usize,
+    prof: usize,
+    analyzed: Option<(usize, usize)>,
+    result: Option<Result<crate::obsimport::Imported, String>>,
+    replace: bool,
+    audio: bool,
+    video: bool,
+    stream: bool,
+    docks: bool,
+}
+
+const CAMERA_RES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (854, 480), (640, 360)];
+
+struct Toast {
+    text: String,
+    error: bool,
+    until: Instant,
+}
+
+pub struct App {
+    shared: SharedRef,
+    sources: Arc<Mutex<SourceManager>>,
+    preview: Arc<Mutex<Preview>>,
+    stats: Arc<Mutex<CompStats>>,
+    outputs: OutputManager,
+    device: wgpu::Device,
+    renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
+    preview_tex: Option<(u64, egui::TextureId)>,
+    selected: Option<u64>,
+    drag: Option<Drag>,
+    dialog: Option<Dialog>,
+    toasts: Vec<Toast>,
+    save_due: Option<Instant>,
+    encoders: (bool, Vec<Encoder>),
+    selftest: Option<crate::selftest::SelfTest>,
+    pub mixer: Arc<Mixer>,
+    meters: HashMap<u64, [f32; 2]>,
+    master_meter: [f32; 2],
+    /// Texto editado: (escala actual, tamaño anterior) para mantener la escala al re-renderizar.
+    rescale: HashMap<u64, (f32, (u32, u32))>,
+    docks: crate::docks::Docks,
+    dock_tab: usize,
+    /// Stinger preparado para la próxima transición.
+    stinger: Option<crate::stinger::Stinger>,
+    playing_stinger: Option<crate::stinger::Stinger>,
+    layout_open: bool,
+    /// Panel que se está arrastrando en modo edición.
+    drag_dock: Option<DockId>,
+    chat: Option<crate::chat::Chat>,
+    chat_edit: bool,
+    /// Rectángulos de los paneles del último frame (para soltar).
+    dock_rects: Vec<(DockId, DockArea, Rect)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let rs = cc.wgpu_render_state.as_ref().expect("se requiere el backend wgpu");
+        style(&cc.egui_ctx);
+        let cfg = Config::load();
+        let fps = cfg.settings.fps;
+        let ffmpeg = cfg.settings.ffmpeg_path.clone();
+        let hub = Arc::new(OutputHub::default());
+        let mixer = Mixer::new();
+        mixer.sync(&cfg.audio);
+        mixer.spawn(hub.clone());
+        let shared: SharedRef = Arc::new(Mutex::new(Shared { cfg, transition: None }));
+        let sources = Arc::new(Mutex::new(SourceManager::new(fps, crate::output::ffmpeg_path(&ffmpeg), mixer.clone())));
+        let preview = Arc::new(Mutex::new(Preview::default()));
+        let stats = Arc::new(Mutex::new(CompStats::default()));
+        let ctx = cc.egui_ctx.clone();
+        crate::compositor::spawn(
+            rs.device.clone(),
+            rs.queue.clone(),
+            shared.clone(),
+            sources.clone(),
+            preview.clone(),
+            stats.clone(),
+            hub.clone(),
+            {
+                // la vista previa se redibuja a sus propios FPS (por defecto 30), no a los del lienzo
+                let sh = shared.clone();
+                let last = Mutex::new(Instant::now());
+                move || {
+                    let fps = sh.lock().cfg.settings.preview_fps;
+                    if fps == 0 {
+                        return;
+                    }
+                    let mut l = last.lock();
+                    if l.elapsed() + Duration::from_millis(2) >= Duration::from_micros(1_000_000 / fps as u64) {
+                        *l = Instant::now();
+                        ctx.request_repaint();
+                    }
+                }
+            },
+        );
+        let mut app = Self {
+            shared,
+            sources,
+            preview,
+            stats,
+            outputs: OutputManager::new(hub),
+            device: rs.device.clone(),
+            renderer: rs.renderer.clone(),
+            preview_tex: None,
+            selected: None,
+            drag: None,
+            dialog: None,
+            toasts: Vec::new(),
+            save_due: None,
+            encoders: crate::output::available_encoders(&ffmpeg),
+            selftest: crate::selftest::SelfTest::from_env(),
+            mixer,
+            meters: HashMap::new(),
+            master_meter: [0.0; 2],
+            rescale: HashMap::new(),
+            docks: crate::docks::Docks::new(Some(cc.embedded_views().clone())),
+            dock_tab: 0,
+            stinger: None,
+            playing_stinger: None,
+            layout_open: false,
+            drag_dock: None,
+            chat: None,
+            chat_edit: false,
+            dock_rects: Vec::new(),
+        };
+        app.sync_sources();
+        if !app.encoders.0 {
+            app.toast("No se encontró FFmpeg. Instálalo (winget install ffmpeg) o indica su ruta en Ajustes.", true);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------ utilidades
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toasts.push(Toast { text: text.into(), error, until: Instant::now() + Duration::from_secs(if error { 8 } else { 4 }) });
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.save_due = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    pub fn sync_sources(&mut self) {
+        let (items, fps) = {
+            let s = self.shared.lock();
+            let items: Vec<(u64, SourceKind)> =
+                s.cfg.scenes.iter().flat_map(|sc| sc.items.iter().map(|i| (i.id, i.kind.clone()))).collect();
+            (items, s.cfg.settings.fps)
+        };
+        let mut src = self.sources.lock();
+        src.fps = fps;
+        src.sync(&items);
+    }
+
+    pub fn sync_audio(&self) {
+        let a = self.shared.lock().cfg.audio.clone();
+        self.mixer.sync(&a);
+    }
+
+    fn with_cfg<R>(&mut self, f: impl FnOnce(&mut Config) -> R) -> R {
+        let r = f(&mut self.shared.lock().cfg);
+        self.mark_dirty();
+        r
+    }
+
+    pub fn add_item(&mut self, name: String, kind: SourceKind) -> u64 {
+        let id = new_id();
+        let (w, h) = {
+            let s = self.shared.lock();
+            (s.cfg.settings.width as f32, s.cfg.settings.height as f32)
+        };
+        let full = matches!(kind, SourceKind::Color { .. });
+        let is_media = matches!(kind, SourceKind::Media { .. });
+        let known = match &kind {
+            SourceKind::Browser { width, height, .. } => Some((*width as f32, *height as f32)),
+            _ => None,
+        };
+        let item = Item {
+            id,
+            name,
+            kind,
+            visible: true,
+            locked: false,
+            x: 0.0,
+            y: 0.0,
+            w: if full { w } else { known.map(|k| k.0).unwrap_or(0.0) },
+            h: if full { h } else { known.map(|k| k.1).unwrap_or(0.0) },
+            opacity: 1.0,
+            flip_h: false,
+        };
+        self.with_cfg(|c| {
+            if let Some(sc) = c.active_mut() {
+                sc.items.push(item);
+            }
+            if is_media {
+                c.audio.media.insert(id, Fader::default());
+            }
+        });
+        self.selected = Some(id);
+        self.sync_sources();
+        id
+    }
+
+    fn remove_item(&mut self, id: u64) {
+        self.with_cfg(|c| {
+            for sc in &mut c.scenes {
+                sc.items.retain(|i| i.id != id);
+            }
+            c.audio.media.remove(&id);
+        });
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.sync_sources();
+    }
+
+    /// Mantiene un stinger preparado (FFmpeg en espera con el primer frame) si la transición lo usa.
+    fn prepare_stinger(&mut self) {
+        if self.playing_stinger.as_ref().map(|p| p.finished.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(false) {
+            self.playing_stinger = None;
+        }
+        let spec = {
+            let s = self.shared.lock();
+            let st = &s.cfg.settings;
+            (st.transition == Transition::Stinger && !st.stinger_path.trim().is_empty()).then(|| crate::stinger::StingerSpec {
+                path: st.stinger_path.trim().to_string(),
+                width: st.width,
+                height: st.height,
+                fps: st.fps,
+            })
+        };
+        match spec {
+            None => self.stinger = None,
+            Some(spec) => {
+                let stale = self.stinger.as_ref().map(|s| s.spec != spec || s.finished.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true);
+                if stale && self.playing_stinger.is_none() {
+                    let ff = self.sources.lock().ffmpeg.clone();
+                    self.stinger = Some(crate::stinger::Stinger::prepare(&ff, spec));
+                }
+            }
+        }
+    }
+
+    pub fn switch_scene(&mut self, id: u64) {
+        let mut s = self.shared.lock();
+        if s.cfg.active_scene == id {
+            return;
+        }
+        let from = s.cfg.active_scene;
+        s.cfg.active_scene = id;
+        let ms = s.cfg.settings.transition_ms;
+        let point = Duration::from_millis(s.cfg.settings.stinger_point_ms as u64);
+        s.transition = match s.cfg.settings.transition {
+            Transition::Fade if ms > 0 => Some(TransitionState { from, to: id, start: Instant::now(), dur: Duration::from_millis(ms as u64), stinger: None }),
+            Transition::Stinger => match self.stinger.take().filter(|st| st.ready()) {
+                Some(mut st) => {
+                    st.play();
+                    let t = TransitionState { from, to: id, start: Instant::now(), dur: Duration::from_secs(15), stinger: Some((st.feed.clone(), st.finished.clone(), point)) };
+                    self.playing_stinger = Some(st);
+                    Some(t)
+                }
+                // aún no está listo: fundido corto
+                None => Some(TransitionState { from, to: id, start: Instant::now(), dur: Duration::from_millis(300), stinger: None }),
+            },
+            _ => None,
+        };
+        drop(s);
+        self.selected = None;
+        self.mark_dirty();
+    }
+
+    pub fn start_output(&mut self, kind: Kind) {
+        // si el codificador elegido no funciona en este equipo (p. ej. driver NVIDIA antiguo), usar
+        // el mejor que sí funcione en vez de fallar
+        let fallback = {
+            let mut s = self.shared.lock();
+            let cur = s.cfg.settings.encoder;
+            let ok = &self.encoders.1;
+            if self.encoders.0 && !ok.contains(&cur) {
+                let best = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::X264].into_iter().find(|e| ok.contains(e)).unwrap_or(Encoder::X264);
+                s.cfg.settings.encoder = best;
+                Some((cur, best))
+            } else {
+                None
+            }
+        };
+        if let Some((from, to)) = fallback {
+            let why = if from == Encoder::Nvenc { " (el driver de NVIDIA es antiguo: actualízalo a la versión 610 o superior para usar NVENC)" } else { "" };
+            self.toast(format!("{} no funciona en este equipo{why}. Se usa {}.", from.label(), to.label()), true);
+            self.mark_dirty();
+        }
+        let (settings, dests) = {
+            let s = self.shared.lock();
+            (s.cfg.settings.clone(), s.cfg.destinations.clone())
+        };
+        match self.outputs.start(kind, &settings, &dests) {
+            Ok(()) => self.toast(
+                match kind {
+                    Kind::Stream => "● ¡En directo! Enviando a todos los destinos activos.",
+                    Kind::Record => "● Grabando…",
+                },
+                false,
+            ),
+            Err(e) => {
+                let msg = e.to_string();
+                self.toast(msg.clone(), true);
+                if msg.contains("destino") || msg.contains("clave") {
+                    self.dialog = Some(Dialog::Destinations(dests));
+                }
+            }
+        }
+    }
+
+    /// Ajusta el tamaño de las fuentes nuevas al recibir su primer frame.
+    fn auto_size(&mut self) {
+        let src = self.sources.lock();
+        let mut s = self.shared.lock();
+        let (cw, ch) = (s.cfg.settings.width as f32, s.cfg.settings.height as f32);
+        let mut changed = false;
+        for sc in &mut s.cfg.scenes {
+            for it in &mut sc.items {
+                if let Some((k, old)) = self.rescale.get(&it.id).copied()
+                    && let Some(feed) = src.feed(it.id)
+                {
+                    let size = feed.size();
+                    if size.0 > 0 && size != old {
+                        it.w = (size.0 as f32 * k).round();
+                        it.h = (size.1 as f32 * k).round();
+                        self.rescale.remove(&it.id);
+                        changed = true;
+                    }
+                }
+                if it.w > 0.0 && it.h > 0.0 {
+                    continue;
+                }
+                let Some(feed) = src.feed(it.id) else { continue };
+                let (fw, fh) = feed.size();
+                if fw == 0 {
+                    continue;
+                }
+                let k = (cw / fw as f32).min(ch / fh as f32).min(1.0);
+                it.w = (fw as f32 * k).round();
+                it.h = (fh as f32 * k).round();
+                it.x = ((cw - it.w) / 2.0).round();
+                it.y = ((ch - it.h) / 2.0).round();
+                changed = true;
+            }
+        }
+        drop(s);
+        drop(src);
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn preview_texture(&mut self) -> Option<(egui::TextureId, (u32, u32))> {
+        let p = self.preview.lock();
+        let view = p.view.as_ref()?;
+        match self.preview_tex {
+            Some((g, _)) if g == p.generation => {}
+            Some((_, id)) => {
+                self.renderer.write().update_egui_texture_from_wgpu_texture(&self.device, view, wgpu::FilterMode::Linear, id);
+                self.preview_tex = Some((p.generation, id));
+            }
+            None => {
+                let id = self.renderer.write().register_native_texture(&self.device, view, wgpu::FilterMode::Linear);
+                self.preview_tex = Some((p.generation, id));
+            }
+        }
+        Some((self.preview_tex.unwrap().1, p.size))
+    }
+
+    // ------------------------------------------------------------ paneles
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("● ").color(ACCENT).size(16.0));
+            ui.label(egui::RichText::new("MultiCast").size(16.0));
+            ui.label(egui::RichText::new("Studio").size(16.0).color(ACCENT).strong());
+            ui.add_space(14.0);
+            let live = self.outputs.session(Kind::Stream);
+            badge(ui, if live.is_some() { "EN DIRECTO" } else { "OFFLINE" }, if live.is_some() { LIVE } else { Color32::from_gray(60) });
+            if let Some(r) = self.outputs.session(Kind::Record) {
+                badge(ui, &format!("● REC {}", fmt_time(r.started.elapsed())), Color32::from_rgb(120, 30, 40));
+            }
+            ui.add_space(8.0);
+            let dests = self.shared.lock().cfg.destinations.clone();
+            let errs = live.map(|s| s.dest_errors.lock().clone()).unwrap_or_default();
+            for d in &dests {
+                let color = if !d.enabled {
+                    Color32::from_gray(70)
+                } else if live.is_some() {
+                    if errs.contains(&d.id) { LIVE } else { OK }
+                } else {
+                    MUTED
+                };
+                let r = ui.label(egui::RichText::new(format!("● {}", d.name)).color(color).size(12.0));
+                r.on_hover_text(if !d.enabled {
+                    "Desactivado"
+                } else if errs.contains(&d.id) {
+                    "Error de conexión (ver Registro)"
+                } else {
+                    "Activo"
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("⚙ Ajustes").clicked() {
+                    let s = self.shared.lock().cfg.settings.clone();
+                    self.dialog = Some(Dialog::Settings(Box::new(s)));
+                }
+                if ui.button("🧩 Distribución").on_hover_text("Activa la edición: arrastra los paneles a donde quieras").clicked() {
+                    self.layout_open = !self.layout_open;
+                }
+                if ui.button("📡 Destinos").clicked() {
+                    let d = self.shared.lock().cfg.destinations.clone();
+                    self.dialog = Some(Dialog::Destinations(d));
+                }
+                if ui.button("📥 Importar de OBS").on_hover_text("Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio").clicked() {
+                    self.open_import();
+                }
+            });
+        });
+    }
+
+    fn casterlabs_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        let docks = self.shared.lock().cfg.casterlabs.all_docks();
+        if self.dock_tab >= docks.len() {
+            self.dock_tab = 0;
+        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("☕ Casterlabs").strong().size(15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⚙").on_hover_text("Configurar docks").clicked() {
+                    let c = self.shared.lock().cfg.casterlabs.clone();
+                    self.dialog = Some(Dialog::Casterlabs(c));
+                }
+                if let Some(d) = docks.get(self.dock_tab) {
+                    if ui.small_button("⟳").on_hover_text("Recargar este dock").clicked() {
+                        self.docks.reload(&d.url);
+                    }
+                    if ui.small_button("↗").on_hover_text("Abrir en el navegador").clicked() {
+                        open_url(&d.url);
+                    }
+                }
+            });
+        });
+        if docks.is_empty() {
+            ui.separator();
+            ui.label(egui::RichText::new(
+                "Aquí aparecen integrados el chat y la actividad de Casterlabs (o cualquier página web).\n\n\
+                 1. Abre Casterlabs Caffeinated en este PC e inicia sesión.\n\
+                 2. En Caffeinated → Docks, copia la URL de cada dock.\n\
+                 3. Pulsa ⚙ y pégalas, o usa «📥 Importar de OBS» si ya los tenías en OBS.\n\n\
+                 Las alertas y widgets de Caffeinated se añaden a la escena como fuente 🌐 Navegador.",
+            ).color(MUTED));
+            ui.add_space(8.0);
+            if ui.link("Descargar Casterlabs").clicked() {
+                open_url("https://casterlabs.co");
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (i, d) in docks.iter().enumerate() {
+                if ui.selectable_label(self.dock_tab == i, &d.title).clicked() {
+                    self.dock_tab = i;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let rect = ui.available_rect_before_wrap().shrink2(Vec2::new(0.0, 2.0));
+        ui.painter().rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(24, 24, 30));
+        if let Some(e) = &self.docks.error {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(12.0), LIVE);
+        }
+        let url = docks[self.dock_tab].url.clone();
+        if self.layout_open {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "(la web se oculta mientras editas)", egui::FontId::proportional(12.0), MUTED);
+        } else {
+            self.docks.show(ui, rect, &url);
+        }
+        ui.allocate_rect(rect, Sense::hover());
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_rect_before_wrap();
+        if self.shared.lock().cfg.settings.preview_fps == 0 {
+            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Vista previa desactivada (🧩 Distribución)").color(MUTED)));
+            return;
+        }
+        let Some((tex, (w, h))) = self.preview_texture() else {
+            ui.centered_and_justified(|ui| ui.label("Iniciando GPU…"));
+            return;
+        };
+        let k = (avail.width() / w as f32).min((avail.height() - 18.0) / h as f32).max(0.01);
+        let size = Vec2::new(w as f32 * k, h as f32 * k);
+        let rect = Rect::from_center_size(Pos2::new(avail.center().x, avail.top() + size.y / 2.0), size);
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect.expand(6.0));
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+        painter.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+
+        let to_canvas = |p: Pos2| Pos2::new((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
+        let to_screen = |x: f32, y: f32| Pos2::new(rect.min.x + x * k, rect.min.y + y * k);
+        let items: Vec<Item> = self.shared.lock().cfg.active().map(|s| s.items.clone()).unwrap_or_default();
+
+        let hit = |p: Pos2| -> Option<u64> {
+            items.iter().rev().find(|i| i.visible && !i.locked && i.w > 0.0 && p.x >= i.x && p.x <= i.x + i.w && p.y >= i.y && p.y <= i.y + i.h).map(|i| i.id)
+        };
+        let handle_at = |p: Pos2, it: &Item| -> Option<Handle> {
+            if it.locked {
+                return None;
+            }
+            let tol = 9.0 / k;
+            let near = |a: f32, b: f32| (a - b).abs() <= tol;
+            let (l, t, r, b) = (it.x, it.y, it.x + it.w, it.y + it.h);
+            let in_x = p.x >= l - tol && p.x <= r + tol;
+            let in_y = p.y >= t - tol && p.y <= b + tol;
+            let left = near(p.x, l) && in_y;
+            let right = near(p.x, r) && in_y;
+            let top = near(p.y, t) && in_x;
+            let bottom = near(p.y, b) && in_x;
+            let mx = near(p.x, (l + r) / 2.0);
+            let my = near(p.y, (t + b) / 2.0);
+            let corner = (left || right) && (top || bottom);
+            let edge = ((left || right) && my) || ((top || bottom) && mx);
+            (corner || edge).then_some(Handle::Resize { left, top, right, bottom })
+        };
+
+        let selected_item = self.selected.and_then(|id| items.iter().find(|i| i.id == id)).cloned();
+        if let Some(pos) = resp.hover_pos() {
+            let p = to_canvas(pos);
+            let over_handle = selected_item.as_ref().and_then(|it| handle_at(p, it));
+            let cursor = match over_handle {
+                Some(Handle::Resize { left, top, right, bottom }) => {
+                    if (left && top) || (right && bottom) {
+                        egui::CursorIcon::ResizeNwSe
+                    } else if (right && top) || (left && bottom) {
+                        egui::CursorIcon::ResizeNeSw
+                    } else if left || right {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::ResizeVertical
+                    }
+                }
+                _ if hit(p).is_some() => egui::CursorIcon::Move,
+                _ => egui::CursorIcon::Default,
+            };
+            ui.ctx().set_cursor_icon(cursor);
+            if let Some(id) = hit(p)
+                && Some(id) != self.selected
+                && let Some(it) = items.iter().find(|i| i.id == id)
+            {
+                painter.rect_stroke(
+                    Rect::from_min_max(to_screen(it.x, it.y), to_screen(it.x + it.w, it.y + it.h)),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, ACCENT.gamma_multiply(0.7)),
+                    StrokeKind::Middle,
+                );
+            }
+        }
+
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let p = to_canvas(pos);
+            let handle = selected_item.as_ref().and_then(|it| handle_at(p, it).map(|h| (it.id, h)));
+            let target = handle.or_else(|| hit(p).map(|id| (id, Handle::Move)));
+            if let Some((id, h)) = target
+                && let Some(it) = items.iter().find(|i| i.id == id)
+            {
+                self.selected = Some(id);
+                self.drag = Some(Drag { id, handle: h, start: p, orig: (it.x, it.y, it.w, it.h) });
+            } else {
+                self.selected = None;
+            }
+        } else if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            self.selected = hit(to_canvas(pos));
+        }
+        if resp.double_clicked()
+            && let Some(id) = self.selected
+        {
+            self.open_properties(id);
+        }
+
+        if let Some(d) = &self.drag {
+            if resp.dragged()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let p = to_canvas(pos);
+                let (dx, dy) = (p.x - d.start.x, p.y - d.start.y);
+                let (ox, oy, ow, oh) = d.orig;
+                let (free, no_snap) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+                let snap = if no_snap { 0.0 } else { 12.0 / k };
+                let (cw, chh) = (w as f32, h as f32);
+                let id = d.id;
+                let handle = d.handle;
+                let mut s = self.shared.lock();
+                if let Some(it) = s.cfg.active_mut().and_then(|sc| sc.items.iter_mut().find(|i| i.id == id)) {
+                    match handle {
+                        Handle::Move => {
+                            let mut nx = ox + dx;
+                            let mut ny = oy + dy;
+                            for t in [0.0, cw - ow, (cw - ow) / 2.0] {
+                                if (nx - t).abs() < snap {
+                                    nx = t;
+                                    break;
+                                }
+                            }
+                            for t in [0.0, chh - oh, (chh - oh) / 2.0] {
+                                if (ny - t).abs() < snap {
+                                    ny = t;
+                                    break;
+                                }
+                            }
+                            it.x = nx.round();
+                            it.y = ny.round();
+                        }
+                        Handle::Resize { left, top, right, bottom } => {
+                            let (mut x, mut y, mut nw, mut nh) = (ox, oy, ow, oh);
+                            if right {
+                                nw = ow + dx;
+                            }
+                            if bottom {
+                                nh = oh + dy;
+                            }
+                            if left {
+                                nw = ow - dx;
+                                x = ox + dx;
+                            }
+                            if top {
+                                nh = oh - dy;
+                                y = oy + dy;
+                            }
+                            let corner = (left || right) && (top || bottom);
+                            if corner && !free && oh > 0.0 {
+                                let ratio = ow / oh;
+                                if (nw / ow).abs() > (nh / oh).abs() {
+                                    nh = nw / ratio;
+                                } else {
+                                    nw = nh * ratio;
+                                }
+                                if left {
+                                    x = ox + ow - nw;
+                                }
+                                if top {
+                                    y = oy + oh - nh;
+                                }
+                            }
+                            it.x = x.round();
+                            it.y = y.round();
+                            it.w = nw.max(8.0).round();
+                            it.h = nh.max(8.0).round();
+                        }
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                self.drag = None;
+                self.mark_dirty();
+            }
+        }
+
+        // contorno de selección (solo en la vista previa, no sale en la emisión)
+        if let Some(id) = self.selected
+            && let Some(it) = self.shared.lock().cfg.active().and_then(|s| s.items.iter().find(|i| i.id == id)).cloned()
+            && it.w > 0.0
+        {
+            let r = Rect::from_min_max(to_screen(it.x, it.y), to_screen(it.x + it.w, it.y + it.h));
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, LIVE), StrokeKind::Middle);
+            if !it.locked {
+                for p in [r.left_top(), r.center_top(), r.right_top(), r.right_center(), r.right_bottom(), r.center_bottom(), r.left_bottom(), r.left_center()] {
+                    painter.rect_filled(Rect::from_center_size(p, Vec2::splat(8.0)), CornerRadius::ZERO, LIVE);
+                }
+            }
+        }
+
+        // teclado: flechas y Supr
+        if self.dialog.is_none()
+            && let Some(id) = self.selected
+            && !ui.ctx().egui_wants_keyboard_input()
+        {
+            let (dl, step, del) = ui.input(|i| {
+                let step = if i.modifiers.shift { 10.0 } else { 1.0 };
+                let mut d = (0.0f32, 0.0f32);
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    d.0 -= 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    d.0 += 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    d.1 -= 1.0;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    d.1 += 1.0;
+                }
+                (d, step, i.key_pressed(egui::Key::Delete))
+            });
+            if dl != (0.0, 0.0) {
+                self.with_cfg(|c| {
+                    if let Some(it) = c.active_mut().and_then(|s| s.items.iter_mut().find(|i| i.id == id)) {
+                        it.x += dl.0 * step;
+                        it.y += dl.1 * step;
+                    }
+                });
+            }
+            if del {
+                self.remove_item(id);
+            }
+        }
+
+        let hint = "Clic: seleccionar · arrastrar: mover · bordes: escalar (Shift = libre, Ctrl = sin imán) · doble clic: propiedades · Supr: borrar";
+        ui.painter().text(
+            Pos2::new(avail.center().x, rect.bottom() + 10.0),
+            egui::Align2::CENTER_CENTER,
+            hint,
+            egui::FontId::proportional(11.0),
+            MUTED,
+        );
+    }
+
+    fn scenes_dock(&mut self, ui: &mut egui::Ui) {
+        dock_title(ui, "ESCENAS");
+        let (scenes, active): (Vec<(u64, String)>, u64) = {
+            let s = self.shared.lock();
+            (s.cfg.scenes.iter().map(|s| (s.id, s.name.clone())).collect(), s.cfg.active_scene)
+        };
+        egui::ScrollArea::vertical().id_salt("scenes").max_height(ui.available_height() - 34.0).show(ui, |ui| {
+            for (i, (id, name)) in scenes.iter().enumerate() {
+                let label = if *id == active { format!("{name}   • EN VIVO") } else { name.clone() };
+                let r = ui.add_sized([ui.available_width(), 24.0], egui::Button::selectable(*id == active, label));
+                if r.clicked() {
+                    self.switch_scene(*id);
+                }
+                if r.double_clicked() {
+                    self.dialog = Some(Dialog::RenameScene { id: *id, name: name.clone(), is_new: false });
+                }
+                if i < 9 {
+                    r.on_hover_text(format!("Atajo: Ctrl+{}", i + 1));
+                }
+            }
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("+").on_hover_text("Añadir escena").clicked() {
+                    let n = self.shared.lock().cfg.scenes.len() + 1;
+                    self.dialog = Some(Dialog::RenameScene { id: 0, name: format!("Escena {n}"), is_new: true });
+                }
+                if ui.button("−").on_hover_text("Eliminar escena").clicked() {
+                    let ok = self.with_cfg(|c| {
+                        if c.scenes.len() <= 1 {
+                            return false;
+                        }
+                        let idx = c.scenes.iter().position(|s| s.id == c.active_scene).unwrap_or(0);
+                        c.scenes.remove(idx);
+                        c.active_scene = c.scenes[idx.saturating_sub(1).min(c.scenes.len() - 1)].id;
+                        true
+                    });
+                    if ok {
+                        self.shared.lock().transition = None;
+                        self.sync_sources();
+                    } else {
+                        self.toast("Debe quedar al menos una escena.", true);
+                    }
+                }
+                if ui.button("✏").on_hover_text("Renombrar").clicked() {
+                    let s = self.shared.lock();
+                    if let Some(sc) = s.cfg.active() {
+                        let d = Dialog::RenameScene { id: sc.id, name: sc.name.clone(), is_new: false };
+                        drop(s);
+                        self.dialog = Some(d);
+                    }
+                }
+                if ui.button("⧉").on_hover_text("Duplicar").clicked() {
+                    self.with_cfg(|c| {
+                        if let Some(sc) = c.active().cloned() {
+                            let mut copy = sc.clone();
+                            copy.id = new_id();
+                            copy.name = format!("{} (copia)", sc.name);
+                            for it in &mut copy.items {
+                                it.id = new_id();
+                            }
+                            let idx = c.scenes.iter().position(|s| s.id == sc.id).unwrap_or(0);
+                            c.scenes.insert(idx + 1, copy);
+                        }
+                    });
+                    self.sync_sources();
+                }
+                if ui.button("▲").clicked() {
+                    self.with_cfg(|c| move_scene(c, -1));
+                }
+                if ui.button("▼").clicked() {
+                    self.with_cfg(|c| move_scene(c, 1));
+                }
+            });
+        });
+    }
+
+    fn sources_dock(&mut self, ui: &mut egui::Ui) {
+        dock_title(ui, "FUENTES");
+        let items: Vec<Item> = self.shared.lock().cfg.active().map(|s| s.items.clone()).unwrap_or_default();
+        let errors: Vec<(u64, Option<String>, bool)> = {
+            let src = self.sources.lock();
+            items
+                .iter()
+                .map(|i| match src.feed(i.id) {
+                    Some(f) => (i.id, f.error.lock().clone(), f.size().0 > 0),
+                    None => (i.id, None, true),
+                })
+                .collect()
+        };
+        let mut toggle_vis = None;
+        let mut toggle_lock = None;
+        let mut restart = None;
+        egui::ScrollArea::vertical().id_salt("sources").max_height(ui.available_height() - 34.0).show(ui, |ui| {
+            if items.is_empty() {
+                ui.label(egui::RichText::new("Sin fuentes. Pulsa + para añadir.").color(MUTED));
+            }
+            for it in items.iter().rev() {
+                let (_, err, ready) = errors.iter().find(|e| e.0 == it.id).cloned().unwrap_or((it.id, None, true));
+                ui.horizontal(|ui| {
+                    let mut text = format!("{} {}", it.kind.icon(), it.name);
+                    if err.is_some() {
+                        text.push_str("  ⚠");
+                    } else if !ready {
+                        text.push_str("  …");
+                    }
+                    let mut rt = egui::RichText::new(text);
+                    if !it.visible {
+                        rt = rt.color(MUTED).strikethrough();
+                    }
+                    let w = ui.available_width() - 72.0;
+                    let r = ui.add_sized([w.max(40.0), 22.0], egui::Button::selectable(self.selected == Some(it.id), rt));
+                    if r.clicked() {
+                        self.selected = Some(it.id);
+                    }
+                    if r.double_clicked() {
+                        self.open_properties(it.id);
+                    }
+                    if let Some(e) = &err {
+                        r.on_hover_text(format!("{e}\n(clic derecho → reintentar)")).context_menu(|ui| {
+                            if ui.button("Reintentar captura").clicked() {
+                                restart = Some(it.id);
+                                ui.close();
+                            }
+                        });
+                    }
+                    if ui.small_button(if it.visible { "👁" } else { "◌" }).on_hover_text("Mostrar/ocultar").clicked() {
+                        toggle_vis = Some(it.id);
+                    }
+                    if ui.small_button(if it.locked { "🔒" } else { "🔓" }).on_hover_text("Bloquear").clicked() {
+                        toggle_lock = Some(it.id);
+                    }
+                });
+            }
+        });
+        if let Some(id) = toggle_vis {
+            self.with_cfg(|c| item_mut(c, id, |i| i.visible = !i.visible));
+        }
+        if let Some(id) = toggle_lock {
+            self.with_cfg(|c| item_mut(c, id, |i| i.locked = !i.locked));
+        }
+        if let Some(id) = restart {
+            self.sources.lock().restart(id);
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("+").on_hover_text("Añadir fuente").clicked() {
+                    self.dialog = Some(Dialog::AddSource { step: AddStep::Pick });
+                }
+                let sel = self.selected;
+                if ui.add_enabled(sel.is_some(), egui::Button::new("−")).on_hover_text("Eliminar fuente").clicked()
+                    && let Some(id) = sel
+                {
+                    self.remove_item(id);
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("⚙")).on_hover_text("Propiedades").clicked()
+                    && let Some(id) = sel
+                {
+                    self.open_properties(id);
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("▲")).on_hover_text("Traer adelante").clicked() {
+                    self.move_selected(1);
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("▼")).on_hover_text("Enviar atrás").clicked() {
+                    self.move_selected(-1);
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("⤢")).on_hover_text("Ajustar a pantalla (Shift: estirar)").clicked() {
+                    let stretch = ui.input(|i| i.modifiers.shift);
+                    self.fit_selected(stretch);
+                }
+            });
+        });
+    }
+
+    fn move_selected(&mut self, dir: i32) {
+        let Some(id) = self.selected else { return };
+        self.with_cfg(|c| {
+            if let Some(sc) = c.active_mut()
+                && let Some(i) = sc.items.iter().position(|x| x.id == id)
+            {
+                let j = i as i32 + dir;
+                if j >= 0 && (j as usize) < sc.items.len() {
+                    sc.items.swap(i, j as usize);
+                }
+            }
+        });
+    }
+
+    fn fit_selected(&mut self, stretch: bool) {
+        let Some(id) = self.selected else { return };
+        let size = self.sources.lock().feed(id).map(|f| f.size());
+        self.with_cfg(|c| {
+            let (cw, ch) = (c.settings.width as f32, c.settings.height as f32);
+            item_mut(c, id, |it| {
+                let (nw, nh) = match size {
+                    Some((w, h)) if w > 0 && !stretch => (w as f32, h as f32),
+                    _ => (cw, ch),
+                };
+                let k = (cw / nw).min(ch / nh);
+                it.w = (nw * k).round();
+                it.h = (nh * k).round();
+                it.x = ((cw - it.w) / 2.0).round();
+                it.y = ((ch - it.h) / 2.0).round();
+            })
+        });
+    }
+
+    pub fn open_import(&mut self) {
+        let inst = crate::obsimport::detect().unwrap_or_default();
+        let (coll, prof) = (inst.current_collection, inst.current_profile);
+        self.dialog = Some(Dialog::ImportObs(Box::new(ImportState {
+            inst,
+            coll,
+            prof,
+            analyzed: None,
+            result: None,
+            replace: true,
+            audio: true,
+            video: true,
+            stream: true,
+            docks: true,
+        })));
+    }
+
+    /// Aplica una importación de OBS. Devuelve el mensaje para el usuario.
+    pub fn apply_import(&mut self, r: crate::obsimport::Imported, st: &ImportState) -> String {
+        let mut notes: Vec<String> = Vec::new();
+        let avail = self.encoders.1.clone();
+        let n_scenes = r.scenes.len();
+        let fps_before = self.shared.lock().cfg.settings.fps;
+        for (id, k) in &r.rescale {
+            self.rescale.insert(*id, (*k, (0, 0)));
+        }
+        self.with_cfg(|c| {
+            if st.replace {
+                c.scenes = r.scenes.clone();
+                c.audio.media.retain(|id, _| *id == BROWSER_AUDIO_ID);
+            } else {
+                c.scenes.extend(r.scenes.iter().cloned());
+            }
+            if let Some(name) = &r.active_scene
+                && let Some(sc) = c.scenes.iter().find(|s| &s.name == name)
+            {
+                c.active_scene = sc.id;
+            }
+            if c.scene(c.active_scene).is_none()
+                && let Some(sc) = c.scenes.first()
+            {
+                c.active_scene = sc.id;
+            }
+            for it in c.scenes.iter().flat_map(|s| s.items.iter()) {
+                if matches!(it.kind, SourceKind::Media { .. }) {
+                    c.audio.media.entry(it.id).or_default();
+                }
+            }
+            if st.audio && !r.audio.is_empty() {
+                c.audio.sources = r.audio.clone();
+            }
+            if let Some((t, ms)) = r.transition {
+                c.settings.transition = t;
+                c.settings.transition_ms = ms;
+            }
+            if let Some((path, point)) = &r.stinger {
+                c.settings.stinger_path = path.clone();
+                c.settings.stinger_point_ms = *point;
+            }
+            if st.video
+                && let Some(v) = &r.video
+            {
+                c.settings.width = v.width.clamp(320, 3840) & !1;
+                c.settings.height = v.height.clamp(240, 2160) & !1;
+                c.settings.fps = v.fps;
+                if let Some(b) = v.video_bitrate {
+                    c.settings.video_bitrate = b.clamp(500, 50000);
+                }
+                if let Some(b) = v.audio_bitrate {
+                    c.settings.audio_bitrate = b.clamp(64, 320);
+                }
+                if let Some(k) = v.keyframe_sec {
+                    c.settings.keyframe_sec = k.clamp(1, 10);
+                }
+                if let Some(e) = v.encoder {
+                    if avail.contains(&e) {
+                        c.settings.encoder = e;
+                    } else {
+                        notes.push(format!("el codificador {e:?} de OBS no está disponible en FFmpeg; se mantiene {:?}", c.settings.encoder));
+                    }
+                }
+                if let Some(p) = &v.record_path
+                    && p.is_dir()
+                {
+                    c.settings.record_path = p.clone();
+                }
+                if let Some(m) = v.record_mkv {
+                    c.settings.record_mkv = m;
+                }
+            }
+            if st.stream
+                && let Some(d) = &r.destination
+            {
+                // sustituir un destino vacío de la misma plataforma o uno idéntico
+                if let Some(slot) = c.destinations.iter_mut().find(|x| x.platform == d.platform && (x.key.is_empty() || x.server == d.server)) {
+                    let id = slot.id;
+                    *slot = d.clone();
+                    slot.id = id;
+                } else {
+                    c.destinations.push(d.clone());
+                }
+            }
+            if st.docks {
+                for d in &r.docks {
+                    if !c.casterlabs.docks.iter().any(|x| x.url == d.url) && c.casterlabs.chat_url != d.url && c.casterlabs.activity_url != d.url {
+                        c.casterlabs.docks.push(d.clone());
+                    }
+                }
+            }
+        });
+        self.selected = None;
+        self.sync_sources();
+        if self.shared.lock().cfg.settings.fps != fps_before {
+            self.sources.lock().restart_all();
+        }
+        self.sync_audio();
+        let _ = self.shared.lock().cfg.save();
+        let mut msg = format!("Importadas {n_scenes} escenas de OBS.");
+        if !notes.is_empty() {
+            msg.push_str(&format!(" Nota: {}.", notes.join("; ")));
+        }
+        msg
+    }
+
+    fn open_properties(&mut self, id: u64) {
+        let s = self.shared.lock();
+        if let Some(it) = s.cfg.scenes.iter().flat_map(|sc| sc.items.iter()).find(|i| i.id == id) {
+            let kind = it.kind.clone();
+            let d0 = (it.name.clone(), it.opacity, it.flip_h);
+            drop(s);
+            let cams = if matches!(kind, SourceKind::Camera { .. }) { sources::list_cameras(&self.sources.lock().ffmpeg) } else { Vec::new() };
+            self.dialog = Some(Dialog::Properties { id, name: d0.0, opacity: d0.1, flip: d0.2, kind, cams });
+        }
+    }
+
+    /// Cambia el contenido de una fuente (reinicia su captura/render).
+    fn apply_kind(&mut self, id: u64, kind: SourceKind) {
+        let size = self.sources.lock().feed(id).map(|f| f.size()).unwrap_or((0, 0));
+        let mut rescale = None;
+        let mut changed = false;
+        self.with_cfg(|c| {
+            item_mut(c, id, |it| {
+                if it.kind == kind {
+                    return;
+                }
+                changed = true;
+                match &kind {
+                    // el texto mantiene la escala actual al cambiar de tamaño
+                    SourceKind::Text(_) if size.0 > 0 && it.w > 0.0 => rescale = Some((it.w / size.0 as f32, size)),
+                    SourceKind::Browser { width, height, .. } => {
+                        let k = if size.0 > 0 && it.w > 0.0 { it.w / size.0 as f32 } else { 1.0 };
+                        it.w = (*width as f32 * k).round();
+                        it.h = (*height as f32 * k).round();
+                    }
+                    SourceKind::Color { .. } => {}
+                    // otro contenido: tamaño automático al llegar su primer frame
+                    _ => {
+                        it.w = 0.0;
+                        it.h = 0.0;
+                    }
+                }
+                it.kind = kind;
+            })
+        });
+        if let Some(r) = rescale {
+            self.rescale.insert(id, r);
+        }
+        if changed {
+            self.sync_sources();
+        }
+    }
+
+    fn audio_dock(&mut self, ui: &mut egui::Ui) {
+        dock_title(ui, "MEZCLADOR DE AUDIO");
+        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.2);
+        let decay = 0.5f32.powf(dt / 0.12);
+        struct Row {
+            target: Option<(u64, bool)>, // (id, es_multimedia); None = master
+            name: String,
+            fader: Fader,
+            error: Option<String>,
+            level: [f32; 2],
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        {
+            let s = self.shared.lock();
+            for src in &s.cfg.audio.sources {
+                rows.push(Row { target: Some((src.id, false)), name: src.name.clone(), fader: src.fader, error: None, level: [0.0; 2] });
+            }
+            for it in s.cfg.scenes.iter().flat_map(|sc| sc.items.iter()) {
+                if matches!(it.kind, SourceKind::Media { .. }) && self.mixer.input(it.id).is_some() {
+                    rows.push(Row {
+                        target: Some((it.id, true)),
+                        name: format!("🎞 {}", it.name),
+                        fader: s.cfg.audio.media.get(&it.id).copied().unwrap_or_default(),
+                        error: None,
+                        level: [0.0; 2],
+                    });
+                }
+            }
+            if self.mixer.input(BROWSER_AUDIO_ID).is_some() {
+                rows.push(Row {
+                    target: Some((BROWSER_AUDIO_ID, true)),
+                    name: "🌐 Widgets".into(),
+                    fader: s.cfg.audio.media.get(&BROWSER_AUDIO_ID).copied().unwrap_or_default(),
+                    error: None,
+                    level: [0.0; 2],
+                });
+            }
+            rows.push(Row { target: None, name: "Master".into(), fader: s.cfg.audio.master, error: None, level: [0.0; 2] });
+        }
+        for r in &mut rows {
+            let peak = match r.target {
+                Some((id, _)) => match self.mixer.input(id) {
+                    Some(inp) => {
+                        r.error = inp.error.lock().clone();
+                        inp.take_peak()
+                    }
+                    None => [0.0; 2],
+                },
+                None => self.mixer.take_master_peak(),
+            };
+            let slot = match r.target {
+                Some((id, _)) => self.meters.entry(id).or_insert([0.0; 2]),
+                None => &mut self.master_meter,
+            };
+            for c in 0..2 {
+                slot[c] = peak[c].max(slot[c] * decay);
+            }
+            r.level = *slot;
+        }
+        let mut changes: Vec<(Option<(u64, bool)>, Fader)> = Vec::new();
+        let mut edit = None;
+        egui::ScrollArea::vertical().id_salt("mixer").max_height(ui.available_height() - 30.0).show(ui, |ui| {
+            for r in &rows {
+                let master = r.target.is_none();
+                if master {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    let mut name = egui::RichText::new(&r.name).size(12.0);
+                    if master {
+                        name = name.strong();
+                    }
+                    if r.error.is_some() {
+                        name = name.color(LIVE);
+                    }
+                    ui.spacing_mut().slider_width = 90.0;
+                    let nr = ui
+                        .allocate_ui_with_layout(Vec2::new(118.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(118.0);
+                            ui.add(egui::Label::new(name).truncate())
+                        })
+                        .inner;
+                    if let Some(e) = &r.error {
+                        nr.on_hover_text(format!("⚠ {e}\n(⚙ → Guardar para reintentar)"));
+                    }
+                    // medidor | dB | fader | mute | ⚙  (5 huecos entre widgets)
+                    let rest = 50.0 + 96.0 + 26.0 + 26.0 + 5.0 * ui.spacing().item_spacing.x + 6.0;
+                    let mw = (ui.available_width() - rest).max(40.0);
+                    meter(ui, r.level, mw);
+                    let mut db = if r.fader.volume <= 0.001 { -60.0 } else { audio::to_db(r.fader.volume).clamp(-60.0, 6.0) };
+                    let label = if db <= -59.9 { "−∞".to_string() } else { format!("{db:+.1} dB") };
+                    ui.add_sized([50.0, 18.0], egui::Label::new(egui::RichText::new(label).size(11.0).monospace().color(MUTED)));
+                    let resp = ui.add_sized([96.0, 18.0], egui::Slider::new(&mut db, -60.0..=6.0).show_value(false));
+                    let mut f = r.fader;
+                    if resp.changed() {
+                        f.volume = if db <= -59.9 { 0.0 } else { 10f32.powf(db / 20.0) };
+                    }
+                    if resp.double_clicked() {
+                        f.volume = 1.0;
+                    }
+                    resp.on_hover_text("Doble clic: 0 dB");
+                    let mute = ui.add_sized(
+                        [26.0, 18.0],
+                        egui::Button::new(if f.muted { "🔇" } else { "🔊" }).fill(if f.muted { Color32::from_rgb(120, 30, 40) } else { Color32::from_gray(40) }),
+                    );
+                    if mute.on_hover_text("Silenciar").clicked() {
+                        f.muted = !f.muted;
+                    }
+                    if f != r.fader {
+                        changes.push((r.target, f));
+                    }
+                    if let Some((id, false)) = r.target {
+                        if ui.add_sized([26.0, 18.0], egui::Button::new("⚙")).on_hover_text("Dispositivo y puerta de ruido").clicked() {
+                            edit = Some(id);
+                        }
+                    } else {
+                        ui.add_space(26.0);
+                    }
+                });
+            }
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if ui.button("+ Añadir audio").on_hover_text("Otro micrófono, entrada de línea o salida (p. ej. Voicemeeter)").clicked() {
+                let src = AudioSource { id: new_id(), name: "Micrófono 2".into(), kind: AudioKind::Input { device: None }, fader: Fader::default(), gate_db: None };
+                self.dialog = Some(Dialog::Audio { src, is_new: true, devices: audio::list_devices(false) });
+            }
+        });
+        if !changes.is_empty() {
+            self.with_cfg(|c| {
+                for (t, f) in changes {
+                    match t {
+                        None => c.audio.master = f,
+                        Some((id, true)) => {
+                            c.audio.media.insert(id, f);
+                        }
+                        Some((id, false)) => {
+                            if let Some(s) = c.audio.sources.iter_mut().find(|s| s.id == id) {
+                                s.fader = f;
+                            }
+                        }
+                    }
+                }
+            });
+            self.sync_audio();
+        }
+        if let Some(id) = edit {
+            let src = self.shared.lock().cfg.audio.sources.iter().find(|s| s.id == id).cloned();
+            if let Some(src) = src {
+                let devices = audio::list_devices(matches!(src.kind, AudioKind::Output { .. }));
+                self.dialog = Some(Dialog::Audio { src, is_new: false, devices });
+            }
+        }
+    }
+
+    fn transition_dock(&mut self, ui: &mut egui::Ui) {
+        dock_title(ui, "TRANSICIÓN");
+        let mut s = self.shared.lock();
+        let set = &mut s.cfg.settings;
+        let before = (set.transition, set.transition_ms, set.stinger_path.clone(), set.stinger_point_ms);
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut set.transition, Transition::Fade, "Fundido");
+            ui.radio_value(&mut set.transition, Transition::Cut, "Corte");
+            ui.radio_value(&mut set.transition, Transition::Stinger, "Stinger");
+        });
+        ui.add_space(4.0);
+        let mut pick = false;
+        match set.transition {
+            Transition::Fade => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Duración (ms)").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut set.transition_ms).range(0..=5000).speed(10));
+                });
+            }
+            Transition::Stinger => {
+                ui.horizontal(|ui| {
+                    let name = std::path::Path::new(&set.stinger_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "(sin vídeo)".into());
+                    pick = ui.button("📂").on_hover_text("Elegir vídeo").clicked();
+                    ui.add(egui::Label::new(egui::RichText::new(name).color(MUTED)).truncate());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Cambio a los (ms)").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut set.stinger_point_ms).range(0..=10000).speed(10));
+                });
+            }
+            Transition::Cut => {}
+        }
+        let changed = before != (set.transition, set.transition_ms, set.stinger_path.clone(), set.stinger_point_ms);
+        drop(s);
+        if pick
+            && let Some(p) = rfd::FileDialog::new().add_filter("Vídeo", &["webm", "mov", "mp4", "mkv", "avi"]).pick_file()
+        {
+            self.shared.lock().cfg.settings.stinger_path = p.to_string_lossy().into_owned();
+            self.mark_dirty();
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn controls_dock(&mut self, ui: &mut egui::Ui) {
+        dock_title(ui, "CONTROLES");
+        let live = self.outputs.is_active(Kind::Stream);
+        let rec = self.outputs.is_active(Kind::Record);
+        let wide = [ui.available_width(), 34.0];
+        let b = egui::Button::new(egui::RichText::new(if live { "Detener transmisión" } else { "Iniciar transmisión" }).strong().color(Color32::WHITE))
+            .fill(if live { LIVE } else { ACCENT });
+        if ui.add_sized(wide, b).clicked() {
+            if live {
+                self.dialog = Some(Dialog::ConfirmStop);
+            } else {
+                self.start_output(Kind::Stream);
+            }
+        }
+        ui.add_space(4.0);
+        let b = egui::Button::new(if rec { "Detener grabación" } else { "Iniciar grabación" }).fill(if rec { Color32::from_rgb(150, 30, 45) } else { Color32::from_gray(48) });
+        if ui.add_sized(wide, b).clicked() {
+            if rec {
+                self.outputs.stop(Kind::Record);
+            } else {
+                self.start_output(Kind::Record);
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Registro").clicked() {
+                self.dialog = Some(Dialog::Log);
+            }
+            if let Some(f) = self.outputs.last_recording.clone()
+                && !rec
+                && ui.button("Abrir grabación").clicked()
+            {
+                let _ = std::process::Command::new("explorer").arg("/select,").arg(&f).spawn();
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let small = |t: String, c: Color32| egui::RichText::new(t).size(11.0).color(c);
+            match self.outputs.session(Kind::Stream) {
+                Some(s) => {
+                    ui.label(small(format!("● EN DIRECTO {}", fmt_time(s.started.elapsed())), LIVE));
+                }
+                None => {
+                    ui.label(small("Sin transmitir".into(), MUTED));
+                }
+            }
+            let sess = self.outputs.session(Kind::Stream).or_else(|| self.outputs.session(Kind::Record));
+            if let Some(s) = sess {
+                let st = s.stats.lock().clone();
+                let cfg_br = {
+                    let c = self.shared.lock();
+                    c.cfg.settings.video_bitrate + c.cfg.settings.audio_bitrate
+                };
+                let br = st.bitrate.map(|b| format!("{b:.0} kb/s")).unwrap_or_else(|| format!("≈{cfg_br} kb/s (CBR)"));
+                ui.label(small(br, MUTED));
+                ui.label(small(format!("{:.0} fps", st.fps), MUTED));
+                let slow = st.speed.parse::<f32>().map(|v| v < 0.95).unwrap_or(false);
+                ui.label(small(format!("velocidad {}x", st.speed), if slow { LIVE } else { MUTED }));
+                let dropped = self.outputs.hub.dropped.load(std::sync::atomic::Ordering::Relaxed);
+                if dropped > 0 || st.drop > 0 {
+                    ui.label(small(format!("perdidos {}", dropped + st.drop), LIVE));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let st = *self.stats.lock();
+                let (w, h, fps) = {
+                    let c = self.shared.lock();
+                    (c.cfg.settings.width, c.cfg.settings.height, c.cfg.settings.fps)
+                };
+                ui.label(small(format!("GPU {:.1} ms · {:.0}/{} fps · lienzo {w}×{h}", st.render_ms, st.fps, fps), MUTED));
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ diálogos
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let mut keep = true;
+        let mut open = true;
+        match &mut dialog {
+            Dialog::AddSource { step } => {
+                let mut next: Option<AddStep> = None;
+                let mut add: Option<(String, SourceKind)> = None;
+                let mut open_props = false;
+                let ffmpeg = self.sources.lock().ffmpeg.clone();
+                egui::Window::new("Añadir fuente").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| match step {
+                    AddStep::Pick => {
+                        ui.label("¿Qué quieres añadir a la escena?");
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if big_button(ui, "🖥  Pantalla / ventana").clicked() {
+                                next = Some(AddStep::Capture { targets: sources::list_targets(), filter: String::new() });
+                            }
+                            if big_button(ui, "🖼  Imagen").clicked()
+                                && let Some(p) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_file()
+                            {
+                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Imagen".into());
+                                add = Some((name, SourceKind::Image { path: p }));
+                            }
+                            if big_button(ui, "⬛  Color sólido").clicked() {
+                                add = Some(("Color".into(), SourceKind::Color { rgba: [124, 92, 255, 255] }));
+                            }
+                            if big_button(ui, "📷  Cámara").clicked() {
+                                next = Some(AddStep::Camera { cams: sources::list_cameras(&ffmpeg), res: CAMERA_RES[0] });
+                            }
+                            if big_button(ui, "🔤  Texto").clicked() {
+                                add = Some(("Texto".into(), SourceKind::Text(TextStyle::default())));
+                                open_props = true;
+                            }
+                            if big_button(ui, "🎞  Vídeo / multimedia").clicked()
+                                && let Some(p) = rfd::FileDialog::new().add_filter("Vídeo y audio", &["mp4", "mkv", "mov", "webm", "avi", "flv", "m4v", "gif", "mp3", "wav"]).pick_file()
+                            {
+                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Vídeo".into());
+                                add = Some((name, SourceKind::Media { path: p, looped: true }));
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if big_button(ui, "🌐  Navegador / widget").on_hover_text("Alertas, chat, widgets de Casterlabs u overlays HTML").clicked() {
+                                next = Some(AddStep::Browser { url: String::new(), size: BROWSER_SIZES[0].1 });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Las alertas y widgets de Casterlabs: Caffeinated → Widgets → copia la URL y añádela como 🌐 Navegador.").color(MUTED).size(11.0));
+                    }
+                    AddStep::Browser { url, size } => {
+                        ui.label("URL de la página o archivo HTML local:");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(url).desired_width(360.0).hint_text("https://… o C:\\overlay.html"));
+                            if ui.button("Archivo local…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().add_filter("Página web", &["html", "htm"]).pick_file()
+                            {
+                                *url = p.to_string_lossy().into_owned();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Tamaño:");
+                            for (label, sz) in BROWSER_SIZES {
+                                ui.selectable_value(size, sz, format!("{label} ({}×{})", sz.0, sz.1));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Ancho");
+                            ui.add(egui::DragValue::new(&mut size.0).range(16..=3840));
+                            ui.label("Alto");
+                            ui.add(egui::DragValue::new(&mut size.1).range(16..=2160));
+                        });
+                        ui.add_space(8.0);
+                        let ok = !url.trim().is_empty();
+                        if ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Añadir").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                            let u = url.trim().to_string();
+                            let name = if u.contains("casterlabs") {
+                                "Widget de Casterlabs".to_string()
+                            } else {
+                                std::path::Path::new(&u).file_stem().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty() && !u.contains("://")).unwrap_or_else(|| "Navegador".into())
+                            };
+                            add = Some((name, SourceKind::Browser { url: u, width: size.0, height: size.1, css: crate::browser::DEFAULT_CSS.into(), fps: 30, muted: false }));
+                        }
+                    }
+                    AddStep::Camera { cams, res } => {
+                        if cams.is_empty() {
+                            ui.label("No se encontró ninguna cámara (DirectShow). Conecta una o abre la app de tu cámara virtual.");
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Resolución:");
+                            egui::ComboBox::from_id_salt("camres").selected_text(format!("{}×{}", res.0, res.1)).show_ui(ui, |ui| {
+                                for r in CAMERA_RES {
+                                    ui.selectable_value(res, r, format!("{}×{}", r.0, r.1));
+                                }
+                            });
+                            if ui.button("⟳").on_hover_text("Buscar cámaras").clicked() {
+                                *cams = sources::list_cameras(&ffmpeg);
+                            }
+                        });
+                        ui.separator();
+                        for c in cams.iter() {
+                            if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(format!("📷 {c}"))).clicked() {
+                                add = Some((c.clone(), SourceKind::Camera { device: c.clone(), width: res.0, height: res.1 }));
+                            }
+                        }
+                    }
+                    AddStep::Capture { targets, filter } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Buscar:");
+                            ui.text_edit_singleline(filter);
+                            if ui.button("⟳").on_hover_text("Actualizar lista").clicked() {
+                                *targets = sources::list_targets();
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                            let f = filter.to_lowercase();
+                            for t in targets.iter().filter(|t| f.is_empty() || t.label.to_lowercase().contains(&f)) {
+                                if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(&t.label).wrap_mode(egui::TextWrapMode::Truncate)).clicked() {
+                                    let name = match &t.kind {
+                                        SourceKind::Monitor { index, .. } => format!("Pantalla {index}"),
+                                        SourceKind::Window { title, .. } => title.chars().take(40).collect(),
+                                        _ => "Captura".into(),
+                                    };
+                                    add = Some((name, t.kind.clone()));
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(n) = next {
+                    *step = n;
+                }
+                if let Some((name, kind)) = add {
+                    let id = self.add_item(name, kind);
+                    keep = false;
+                    if open_props {
+                        self.open_properties(id);
+                        return;
+                    }
+                }
+            }
+            Dialog::Properties { id, name, opacity, flip, kind, cams } => {
+                let id = *id;
+                let before = kind.clone();
+                let mut apply = false;
+                egui::Window::new("Propiedades").open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    egui::Grid::new("props").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        ui.label("Nombre");
+                        ui.text_edit_singleline(name);
+                        ui.end_row();
+                        ui.label("Opacidad");
+                        ui.add(egui::Slider::new(opacity, 0.0..=1.0));
+                        ui.end_row();
+                        ui.label("Voltear horizontal");
+                        ui.checkbox(flip, "");
+                        ui.end_row();
+                        match kind {
+                            SourceKind::Color { rgba } => {
+                                ui.label("Color");
+                                ui.color_edit_button_srgba_unmultiplied(rgba);
+                                ui.end_row();
+                            }
+                            SourceKind::Text(st) => text_editor(ui, st),
+                            SourceKind::Camera { device, width, height } => {
+                                ui.label("Cámara");
+                                egui::ComboBox::from_id_salt("cam").selected_text(device.as_str()).width(260.0).show_ui(ui, |ui| {
+                                    for c in cams.iter() {
+                                        ui.selectable_value(device, c.clone(), c);
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Resolución");
+                                let mut r = (*width, *height);
+                                egui::ComboBox::from_id_salt("camres2").selected_text(format!("{}×{}", r.0, r.1)).show_ui(ui, |ui| {
+                                    for x in CAMERA_RES {
+                                        ui.selectable_value(&mut r, x, format!("{}×{}", x.0, x.1));
+                                    }
+                                });
+                                (*width, *height) = r;
+                                ui.end_row();
+                            }
+                            SourceKind::Media { path, looped } => {
+                                ui.label("Archivo");
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(11.0));
+                                    if ui.button("Cambiar…").clicked()
+                                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                                    {
+                                        *path = p;
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Repetir en bucle");
+                                ui.checkbox(looped, "");
+                                ui.end_row();
+                                ui.label("");
+                                ui.label(egui::RichText::new("El volumen del vídeo se ajusta en el mezclador de audio.").size(11.0).color(MUTED));
+                                ui.end_row();
+                            }
+                            SourceKind::Browser { url, width, height, css, fps, muted } => {
+                                ui.label("URL / archivo");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(url).desired_width(250.0));
+                                    if ui.button("…").on_hover_text("Archivo HTML local").clicked()
+                                        && let Some(p) = rfd::FileDialog::new().add_filter("Página web", &["html", "htm"]).pick_file()
+                                    {
+                                        *url = p.to_string_lossy().into_owned();
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Tamaño");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(width).range(16..=3840));
+                                    ui.label("×");
+                                    ui.add(egui::DragValue::new(height).range(16..=2160));
+                                });
+                                ui.end_row();
+                                ui.label("FPS");
+                                ui.add(egui::Slider::new(fps, 1..=60));
+                                ui.end_row();
+                                ui.label("Silenciar su audio");
+                                ui.checkbox(muted, "");
+                                ui.end_row();
+                                ui.label("CSS personalizado");
+                                ui.add(egui::TextEdit::multiline(css).desired_rows(3).desired_width(280.0).font(egui::TextStyle::Monospace));
+                                ui.end_row();
+                                ui.label("");
+                                ui.horizontal(|ui| {
+                                    if ui.button("🔄 Recargar página").clicked() {
+                                        self.sources.lock().reload_browser(id);
+                                    }
+                                    ui.label(egui::RichText::new("Su audio va al canal «Widgets» del mezclador.").size(11.0).color(MUTED));
+                                });
+                                ui.end_row();
+                            }
+                            SourceKind::Image { path } => {
+                                ui.label("Imagen");
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(11.0));
+                                    if ui.button("Cambiar…").clicked()
+                                        && let Some(p) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_file()
+                                    {
+                                        *path = p;
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                            _ => {}
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("Guardar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                        apply = true;
+                    }
+                });
+                // el texto se aplica en vivo para ver el resultado mientras se escribe
+                let live = matches!(kind, SourceKind::Text(_)) && *kind != before;
+                if live || apply {
+                    let k = kind.clone();
+                    self.apply_kind(id, k);
+                }
+                if apply {
+                    let (n, o, f) = (name.clone(), *opacity, *flip);
+                    self.with_cfg(|cfg| {
+                        item_mut(cfg, id, |it| {
+                            it.name = n;
+                            it.opacity = o;
+                            it.flip_h = f;
+                        })
+                    });
+                    keep = false;
+                }
+            }
+            Dialog::Audio { src, is_new, devices } => {
+                let mut save = false;
+                let mut delete = false;
+                let output = matches!(src.kind, AudioKind::Output { .. });
+                egui::Window::new(if *is_new { "Añadir audio" } else { "Fuente de audio" }).open(&mut open).collapsible(false).default_width(440.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    egui::Grid::new("aud").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        ui.label("Nombre");
+                        ui.text_edit_singleline(&mut src.name);
+                        ui.end_row();
+                        ui.label("Tipo");
+                        ui.horizontal(|ui| {
+                            let mut out = output;
+                            ui.radio_value(&mut out, true, "Lo que suena (salida)");
+                            ui.radio_value(&mut out, false, "Micrófono / entrada");
+                            if out != output {
+                                src.kind = if out { AudioKind::Output { device: None } } else { AudioKind::Input { device: None } };
+                                *devices = audio::list_devices(out);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Dispositivo");
+                        let dev = match &mut src.kind {
+                            AudioKind::Output { device } | AudioKind::Input { device } => device,
+                        };
+                        let cur = dev
+                            .as_ref()
+                            .and_then(|id| devices.iter().find(|d| &d.id == id))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| if dev.is_some() { "(desconectado)".into() } else { "Predeterminado de Windows".into() });
+                        egui::ComboBox::from_id_salt("dev").selected_text(cur).width(280.0).show_ui(ui, |ui| {
+                            ui.selectable_value(dev, None, "Predeterminado de Windows");
+                            for d in devices.iter() {
+                                ui.selectable_value(dev, Some(d.id.clone()), &d.name);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Puerta de ruido");
+                        ui.horizontal(|ui| {
+                            let mut on = src.gate_db.is_some();
+                            ui.checkbox(&mut on, "");
+                            if on != src.gate_db.is_some() {
+                                src.gate_db = on.then_some(-45.0);
+                            }
+                            if let Some(th) = &mut src.gate_db {
+                                ui.add(egui::Slider::new(th, -80.0..=-10.0).suffix(" dB"));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new("La puerta silencia el micro cuando no hablas (ruido de fondo, teclado).").size(11.0).color(MUTED));
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Guardar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                            save = true;
+                        }
+                        if !*is_new && ui.button("Eliminar").clicked() {
+                            delete = true;
+                        }
+                    });
+                });
+                if save || delete {
+                    let (w, new) = (src.clone(), *is_new);
+                    self.with_cfg(|c| {
+                        if delete {
+                            c.audio.sources.retain(|s| s.id != w.id);
+                        } else if new {
+                            c.audio.sources.push(w);
+                        } else if let Some(s) = c.audio.sources.iter_mut().find(|s| s.id == w.id) {
+                            *s = w;
+                        }
+                    });
+                    let cfg = self.shared.lock().cfg.audio.clone();
+                    // reabrir el dispositivo (por si cambió o estaba desconectado)
+                    self.mixer.restart(src.id, &cfg);
+                    keep = false;
+                }
+            }
+            Dialog::Destinations(work) => {
+                let mut save = false;
+                let live = self.outputs.is_active(Kind::Stream);
+                egui::Window::new("📡 Destinos de multistream").open(&mut open).collapsible(false).default_width(860.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label(egui::RichText::new("Marca las plataformas en las que quieres emitir a la vez. La señal se codifica una sola vez y FFmpeg la envía a cada destino; si uno falla, los demás siguen. Las claves se guardan cifradas (DPAPI de Windows).").color(MUTED));
+                    if live {
+                        ui.colored_label(Color32::from_rgb(245, 166, 35), "Estás en directo: los cambios se aplican la próxima vez que inicies.");
+                    }
+                    ui.add_space(6.0);
+                    let mut remove = None;
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::Grid::new("dests").num_columns(6).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
+                            for h in ["Activo", "Plataforma", "Servidor (RTMP)", "Clave de transmisión", "Nombre", ""] {
+                                ui.label(egui::RichText::new(h).color(MUTED).size(11.0));
+                            }
+                            ui.end_row();
+                            for (i, d) in work.iter_mut().enumerate() {
+                                ui.checkbox(&mut d.enabled, "");
+                                let before = d.platform;
+                                egui::ComboBox::from_id_salt(("plat", d.id)).selected_text(d.platform.name()).width(140.0).show_ui(ui, |ui| {
+                                    for p in Platform::ALL {
+                                        ui.selectable_value(&mut d.platform, p, p.name());
+                                    }
+                                });
+                                if before != d.platform {
+                                    if d.server.is_empty() || d.server == before.default_server() {
+                                        d.server = d.platform.default_server().into();
+                                    }
+                                    if d.name.is_empty() || d.name == before.name() {
+                                        d.name = d.platform.name().into();
+                                    }
+                                }
+                                ui.add(egui::TextEdit::singleline(&mut d.server).hint_text("rtmp(s)://…").desired_width(230.0));
+                                ui.add(egui::TextEdit::singleline(&mut d.key).password(true).hint_text("clave secreta").desired_width(200.0));
+                                ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(110.0));
+                                if ui.small_button("✖").on_hover_text(d.platform.help()).clicked() {
+                                    remove = Some(i);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    if let Some(i) = remove {
+                        work.remove(i);
+                    }
+                    ui.add_space(6.0);
+                    for d in work.iter().filter(|d| d.enabled) {
+                        ui.label(egui::RichText::new(format!("{}: {}", d.name, d.platform.help())).size(11.0).color(MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Añadir destino").clicked() {
+                            let mut d = Destination::new(Platform::Custom);
+                            d.enabled = true;
+                            work.push(d);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("Guardar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                                save = true;
+                            }
+                        });
+                    });
+                });
+                if save {
+                    let w = work.clone();
+                    self.with_cfg(|c| c.destinations = w);
+                    keep = false;
+                }
+            }
+            Dialog::Settings(s) => {
+                let mut save = false;
+                let busy = !self.outputs.sessions.is_empty();
+                let encoders = self.encoders.clone();
+                let mut recheck = false;
+                egui::Window::new("⚙ Ajustes").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    if busy {
+                        ui.colored_label(Color32::from_rgb(245, 166, 35), "Hay una salida activa: detenla para cambiar resolución o FPS.");
+                    }
+                    egui::Grid::new("settings").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        section(ui, "Vídeo");
+                        ui.label("Resolución");
+                        ui.add_enabled_ui(!busy, |ui| {
+                            let cur = format!("{}x{}", s.width, s.height);
+                            egui::ComboBox::from_id_salt("res").selected_text(&cur).show_ui(ui, |ui| {
+                                for (w, h, l) in [(1920, 1080, "1920×1080"), (2560, 1440, "2560×1440"), (1600, 900, "1600×900"), (1280, 720, "1280×720"), (1080, 1920, "1080×1920 (vertical)"), (720, 1280, "720×1280 (vertical)")] {
+                                    if ui.selectable_label(s.width == w && s.height == h, l).clicked() {
+                                        s.width = w;
+                                        s.height = h;
+                                    }
+                                }
+                            });
+                        });
+                        ui.end_row();
+                        ui.label("FPS");
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("fps").selected_text(s.fps.to_string()).show_ui(ui, |ui| {
+                                for f in [24, 30, 48, 60] {
+                                    ui.selectable_value(&mut s.fps, f, f.to_string());
+                                }
+                            });
+                        });
+                        ui.end_row();
+                        section(ui, "Emisión");
+                        ui.label("Bitrate de vídeo (kb/s)");
+                        ui.add(egui::DragValue::new(&mut s.video_bitrate).range(500..=50000).speed(50));
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new("Tu subida debe aguantar bitrate × nº de destinos.").size(11.0).color(MUTED));
+                        ui.end_row();
+                        ui.label("Bitrate de audio");
+                        egui::ComboBox::from_id_salt("abr").selected_text(format!("{} kb/s", s.audio_bitrate)).show_ui(ui, |ui| {
+                            for b in [96, 128, 160, 192, 256, 320] {
+                                ui.selectable_value(&mut s.audio_bitrate, b, format!("{b} kb/s"));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Codificador");
+                        egui::ComboBox::from_id_salt("enc").selected_text(s.encoder.label()).show_ui(ui, |ui| {
+                            for e in &encoders.1 {
+                                ui.selectable_value(&mut s.encoder, *e, e.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Preset x264");
+                        egui::ComboBox::from_id_salt("preset").selected_text(&s.x264_preset).show_ui(ui, |ui| {
+                            for p in ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"] {
+                                ui.selectable_value(&mut s.x264_preset, p.to_string(), p);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Keyframe cada (s)");
+                        ui.add(egui::DragValue::new(&mut s.keyframe_sec).range(1..=10));
+                        ui.end_row();
+                        section(ui, "Grabación");
+                        ui.label("Carpeta");
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(s.record_path.to_string_lossy()).size(11.0));
+                            if ui.button("Examinar…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().pick_folder()
+                            {
+                                s.record_path = p;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Formato");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.record_mkv, true, "MKV (recomendado)");
+                            ui.radio_value(&mut s.record_mkv, false, "MP4");
+                        });
+                        ui.end_row();
+                        section(ui, "Avanzado");
+                        ui.label("Ruta de FFmpeg");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut s.ffmpeg_path).hint_text("automático").desired_width(220.0));
+                            if ui.button("…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file()
+                            {
+                                s.ffmpeg_path = p.to_string_lossy().into_owned();
+                                recheck = true;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new(if encoders.0 { format!("FFmpeg: {}", crate::output::ffmpeg_path(&s.ffmpeg_path)) } else { "⚠ FFmpeg no encontrado".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("Guardar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                        save = true;
+                    }
+                });
+                if recheck {
+                    self.encoders = crate::output::available_encoders(&s.ffmpeg_path);
+                }
+                if save {
+                    let new = (**s).clone();
+                    let fps_changed = self.shared.lock().cfg.settings.fps != new.fps;
+                    self.sources.lock().ffmpeg = crate::output::ffmpeg_path(&new.ffmpeg_path);
+                    self.with_cfg(|c| c.settings = new);
+                    if fps_changed {
+                        // reiniciar capturas con el nuevo límite de FPS
+                        self.sync_sources();
+                        self.sources.lock().restart_all();
+                    }
+                    self.toast("Ajustes guardados.", false);
+                    keep = false;
+                }
+            }
+            Dialog::Casterlabs(c) => {
+                let mut save = false;
+                egui::Window::new("☕ Casterlabs").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label(egui::RichText::new("Copia cada URL desde Casterlabs Caffeinated → Docks y pégala aquí. Caffeinated debe estar abierto en este PC.").color(MUTED));
+                    ui.add_space(6.0);
+                    egui::Grid::new("cl").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        ui.label("Chat");
+                        ui.add(egui::TextEdit::singleline(&mut c.chat_url).desired_width(340.0));
+                        ui.end_row();
+                        ui.label("Actividad");
+                        ui.add(egui::TextEdit::singleline(&mut c.activity_url).desired_width(340.0));
+                        ui.end_row();
+                        ui.label("Espectadores");
+                        ui.add(egui::TextEdit::singleline(&mut c.viewers_url).desired_width(340.0));
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Otros docks (cualquier página web)").strong());
+                    let mut del = None;
+                    for (i, d) in c.docks.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(110.0).hint_text("Título"));
+                            ui.add(egui::TextEdit::singleline(&mut d.url).desired_width(300.0).hint_text("https://…"));
+                            if ui.small_button("🗑").clicked() {
+                                del = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = del {
+                        c.docks.remove(i);
+                    }
+                    if ui.small_button("+ Añadir dock").clicked() {
+                        c.docks.push(DockCfg { title: "Dock".into(), url: String::new() });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Guardar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                            save = true;
+                        }
+                        if ui.link("Guía de docks").clicked() {
+                            open_url("https://docs.casterlabs.co/caffeinated/docks");
+                        }
+                    });
+                });
+                if save {
+                    let bad = [&c.chat_url, &c.activity_url, &c.viewers_url].into_iter().chain(c.docks.iter().map(|d| &d.url)).any(|u| !u.trim().is_empty() && !u.trim().starts_with("http"));
+                    if bad {
+                        self.toast("Las URLs deben empezar por http:// o https://", true);
+                    } else {
+                        let v = c.clone();
+                        self.with_cfg(|cfg| cfg.casterlabs = v);
+                        keep = false;
+                    }
+                }
+            }
+            Dialog::ImportObs(st) => {
+                let mut do_import = false;
+                if st.analyzed != Some((st.coll, st.prof)) && !st.inst.collections.is_empty() {
+                    st.analyzed = Some((st.coll, st.prof));
+                    st.result = Some(crate::obsimport::import(&st.inst, st.coll, (!st.inst.profiles.is_empty()).then_some(st.prof)));
+                }
+                egui::Window::new("📥 Importar de OBS Studio").open(&mut open).collapsible(false).default_width(600.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    if st.inst.collections.is_empty() {
+                        ui.label("No se encontró OBS Studio en este PC. Puedes elegir una colección exportada (OBS → Colección de escenas → Exportar).");
+                    }
+                    egui::Grid::new("imp").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        ui.label("Colección de escenas");
+                        ui.horizontal(|ui| {
+                            let cur = st.inst.collections.get(st.coll).map(|c| c.0.clone()).unwrap_or_default();
+                            egui::ComboBox::from_id_salt("impcoll").selected_text(cur).width(260.0).show_ui(ui, |ui| {
+                                for (i, (n, _)) in st.inst.collections.iter().enumerate() {
+                                    ui.selectable_value(&mut st.coll, i, n);
+                                }
+                            });
+                            if ui.button("Archivo .json…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().add_filter("Colección de OBS", &["json"]).pick_file()
+                            {
+                                let n = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                                st.inst.collections.push((format!("{n} (archivo)"), p));
+                                st.coll = st.inst.collections.len() - 1;
+                            }
+                        });
+                        ui.end_row();
+                        if !st.inst.profiles.is_empty() {
+                            ui.label("Perfil");
+                            let cur = st.inst.profiles.get(st.prof).map(|c| c.0.clone()).unwrap_or_default();
+                            egui::ComboBox::from_id_salt("impprof").selected_text(cur).width(260.0).show_ui(ui, |ui| {
+                                for (i, (n, _)) in st.inst.profiles.iter().enumerate() {
+                                    ui.selectable_value(&mut st.prof, i, n);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    match &st.result {
+                        None => {}
+                        Some(Err(e)) => {
+                            ui.colored_label(LIVE, e);
+                        }
+                        Some(Ok(r)) => {
+                            ui.label(egui::RichText::new(r.summary()).strong());
+                            ui.label(egui::RichText::new(r.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" · ")).color(MUTED).size(11.0));
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut st.replace, "Reemplazar mis escenas actuales (si no, se añaden)");
+                            ui.checkbox(&mut st.audio, format!("Fuentes de audio ({}) — reemplazan las del mezclador", r.audio.len()));
+                            if let Some(v) = &r.video {
+                                ui.checkbox(&mut st.video, format!("Vídeo: {}×{} a {} fps, {} kbps, codificador {:?}", v.width, v.height, v.fps, v.video_bitrate.unwrap_or(0), v.encoder.unwrap_or(Encoder::X264)));
+                            }
+                            if let Some(d) = &r.destination {
+                                ui.checkbox(&mut st.stream, format!("Destino de emisión: {} (clave incluida: {})", d.name, if d.key.is_empty() { "no" } else { "sí, se guarda cifrada" }));
+                            }
+                            if !r.docks.is_empty() {
+                                ui.checkbox(&mut st.docks, format!("Docks: {}", r.docks.iter().map(|d| d.title.as_str()).collect::<Vec<_>>().join(", ")));
+                            }
+                            if !r.warnings.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Avisos").strong());
+                                for w in &r.warnings {
+                                    ui.label(egui::RichText::new(format!("• {w}")).size(11.0).color(MUTED));
+                                }
+                            }
+                            ui.add_space(8.0);
+                            if ui.add(egui::Button::new(egui::RichText::new("Importar").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                                do_import = true;
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Los archivos de OBS solo se leen; no se modifican.").size(11.0).color(MUTED));
+                });
+                if do_import && let Some(Ok(r)) = st.result.take() {
+                    let msg = self.apply_import(r, st);
+                    self.toast(msg, false);
+                    keep = false;
+                }
+            }
+            Dialog::RenameScene { id, name, is_new } => {
+                let mut ok = false;
+                egui::Window::new(if *is_new { "Nueva escena" } else { "Renombrar escena" }).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    if ui.button("Aceptar").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        ok = true;
+                    }
+                });
+                if ok && !name.trim().is_empty() {
+                    let (n, sid, new) = (name.trim().to_string(), *id, *is_new);
+                    let mut created = None;
+                    self.with_cfg(|c| {
+                        if new {
+                            let sc = Scene { id: new_id(), name: n, items: Vec::new() };
+                            created = Some(sc.id);
+                            c.scenes.push(sc);
+                        } else if let Some(sc) = c.scenes.iter_mut().find(|s| s.id == sid) {
+                            sc.name = n;
+                        }
+                    });
+                    if let Some(id) = created {
+                        self.switch_scene(id);
+                    }
+                    keep = false;
+                }
+            }
+            Dialog::ConfirmStop => {
+                egui::Window::new("Detener transmisión").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label("¿Terminar el directo en todas las plataformas?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("Detener").color(Color32::WHITE)).fill(LIVE)).clicked() {
+                            self.outputs.stop(Kind::Stream);
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Dialog::Log => {
+                let lines: Vec<_> = self.outputs.log.lock().iter().cloned().collect();
+                egui::Window::new("Registro de FFmpeg").open(&mut open).default_size([820.0, 440.0]).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                        for l in &lines {
+                            let c = match l.level {
+                                Level::Error => Color32::from_rgb(255, 123, 136),
+                                Level::Warn => Color32::from_rgb(245, 166, 35),
+                                Level::Info => Color32::from_gray(200),
+                            };
+                            ui.label(egui::RichText::new(&l.text).monospace().size(11.0).color(c));
+                        }
+                    });
+                });
+            }
+        }
+        if keep && open {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    /// Dibuja los paneles de una zona, uno junto a otro (`horizontal`) o apilados, con divisores
+    /// que se arrastran. Si no caben, la zona se desplaza en vez de aplastarlos.
+    fn dock_area(&mut self, ui: &mut egui::Ui, docks: &[DockPlace], horizontal: bool) {
+        const GAP: f32 = 10.0;
+        let min = if horizontal { 170.0 } else { 120.0 };
+        let r = ui.available_rect_before_wrap();
+        let n = docks.len();
+        let avail = if horizontal { r.width() } else { r.height() };
+        let total_w: f32 = docks.iter().map(|d| d.weight).sum::<f32>().max(0.001);
+        let span = (avail - GAP * (n - 1) as f32).max(min * n as f32);
+        let sizes: Vec<f32> = docks.iter().map(|d| (span * d.weight / total_w).max(min)).collect();
+        let full: f32 = sizes.iter().sum::<f32>() + GAP * (n - 1) as f32;
+        let mut drag: Option<(usize, f32)> = None;
+        let mut body = |ui: &mut egui::Ui, this: &mut Self| {
+            let origin = ui.min_rect().min;
+            let content = if horizontal { Vec2::new(full, r.height()) } else { Vec2::new(r.width(), full) };
+            let (area, _) = ui.allocate_exact_size(content, Sense::hover());
+            let _ = origin;
+            let mut pos = 0.0;
+            for (i, d) in docks.iter().enumerate() {
+                let sz = sizes[i];
+                let sub = if horizontal {
+                    Rect::from_min_size(Pos2::new(area.min.x + pos, area.min.y), Vec2::new(sz, area.height()))
+                } else {
+                    Rect::from_min_size(Pos2::new(area.min.x, area.min.y + pos), Vec2::new(area.width(), sz))
+                };
+                this.dock_rects.push((d.id, d.area, sub));
+                let mut inner = sub;
+                if this.layout_open {
+                    // barra para arrastrar el panel (y ocultarlo)
+                    let bar = Rect::from_min_size(sub.min, Vec2::new(sub.width(), 24.0));
+                    inner.min.y += 26.0;
+                    let dragging = this.drag_dock == Some(d.id);
+                    let p = ui.painter();
+                    p.rect_filled(bar, CornerRadius::same(4), if dragging { ACCENT } else { Color32::from_rgb(52, 46, 92) });
+                    p.rect_stroke(sub, CornerRadius::same(4), Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+                    p.text(bar.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("⠿  {}", d.id.label()), egui::FontId::proportional(13.0), Color32::WHITE);
+                    let close = Rect::from_center_size(Pos2::new(bar.max.x - 14.0, bar.center().y), Vec2::splat(20.0));
+                    let cr = ui.interact(close, ui.scope_id().with(("hide", d.id)), Sense::click());
+                    p.text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(13.0), if cr.hovered() { LIVE } else { Color32::WHITE });
+                    if cr.on_hover_text("Ocultar panel").clicked() {
+                        this.move_dock(d.id, DockArea::Hidden, None);
+                    }
+                    let grab = Rect::from_min_max(bar.min, Pos2::new(close.min.x - 2.0, bar.max.y));
+                    let br = ui.interact(grab, ui.scope_id().with(("grab", d.id)), Sense::drag());
+                    if br.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if br.drag_started() {
+                        this.drag_dock = Some(d.id);
+                    }
+                }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                    ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                    this.draw_dock(ui, d.id);
+                });
+                pos += sz;
+                if i + 1 < n {
+                    let hr = if horizontal {
+                        Rect::from_min_size(Pos2::new(area.min.x + pos, area.min.y), Vec2::new(GAP, area.height()))
+                    } else {
+                        Rect::from_min_size(Pos2::new(area.min.x, area.min.y + pos), Vec2::new(area.width(), GAP))
+                    };
+                    let resp = ui.interact(hr, ui.scope_id().with(("split", i)), Sense::drag());
+                    let hot = resp.hovered() || resp.dragged();
+                    if hot {
+                        ui.ctx().set_cursor_icon(if horizontal { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                    }
+                    let c = hr.center();
+                    let line = if horizontal { [Pos2::new(c.x, hr.min.y + 8.0), Pos2::new(c.x, hr.max.y - 8.0)] } else { [Pos2::new(hr.min.x + 8.0, c.y), Pos2::new(hr.max.x - 8.0, c.y)] };
+                    ui.painter().line_segment(line, Stroke::new(1.0, if hot { ACCENT } else { Color32::from_gray(45) }));
+                    if resp.dragged() {
+                        let d = resp.drag_delta();
+                        drag = Some((i, if horizontal { d.x } else { d.y }));
+                    }
+                    pos += GAP;
+                }
+            }
+        };
+        if full > avail + 1.0 {
+            let sa = if horizontal { egui::ScrollArea::horizontal() } else { egui::ScrollArea::vertical() };
+            sa.id_salt(("dock_area", horizontal, docks[0].id)).auto_shrink([false, false]).show(ui, |ui| body(ui, self));
+        } else {
+            body(ui, self);
+        }
+        if let Some((i, delta)) = drag
+            && delta != 0.0
+        {
+            let (a, b) = (docks[i].id, docks[i + 1].id);
+            let dw = delta / span * total_w;
+            let floor = total_w * min / span;
+            let mut s = self.shared.lock();
+            let l = &mut s.cfg.layout.docks;
+            let wa = l.iter().find(|d| d.id == a).map(|d| d.weight).unwrap_or(0.2);
+            let wb = l.iter().find(|d| d.id == b).map(|d| d.weight).unwrap_or(0.2);
+            let dw = dw.clamp(floor - wa, wb - floor);
+            for d in l.iter_mut() {
+                if d.id == a {
+                    d.weight = wa + dw;
+                } else if d.id == b {
+                    d.weight = wb - dw;
+                }
+            }
+            drop(s);
+            self.mark_dirty();
+        }
+    }
+
+    /// Mueve un panel a una zona; `before` = delante de ese panel (o al final si es None).
+    pub fn move_dock(&mut self, id: DockId, area: DockArea, before: Option<DockId>) {
+        let mut s = self.shared.lock();
+        let l = &mut s.cfg.layout.docks;
+        let Some(i) = l.iter().position(|d| d.id == id) else { return };
+        let mut d = l.remove(i);
+        d.area = area;
+        // peso parecido al de sus nuevos vecinos
+        let ws: Vec<f32> = l.iter().filter(|x| x.area == area).map(|x| x.weight).collect();
+        if !ws.is_empty() {
+            d.weight = ws.iter().sum::<f32>() / ws.len() as f32;
+        }
+        let at = before.and_then(|b| l.iter().position(|x| x.id == b)).unwrap_or_else(|| l.iter().rposition(|x| x.area == area).map(|p| p + 1).unwrap_or(l.len()));
+        l.insert(at, d);
+        drop(s);
+        self.mark_dirty();
+    }
+
+    /// Mientras se arrastra un panel: dónde caería y, al soltar, moverlo.
+    fn dock_drag(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.drag_dock else { return };
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let screen = ctx.content_rect();
+        // (zona, delante de, rectángulo a resaltar)
+        let mut target: Option<(DockArea, Option<DockId>, Rect)> = None;
+        if let Some((oid, area, r)) = self.dock_rects.iter().find(|(o, _, r)| *o != id && r.contains(pos)).copied() {
+            let horizontal = area == DockArea::Bottom;
+            let first_half = if horizontal { pos.x < r.center().x } else { pos.y < r.center().y };
+            let before = if first_half {
+                Some(oid)
+            } else {
+                let list: Vec<DockId> = self.dock_rects.iter().filter(|(o, a, _)| *a == area && *o != id).map(|x| x.0).collect();
+                list.iter().position(|x| *x == oid).and_then(|i| list.get(i + 1).copied())
+            };
+            let hl = match (horizontal, first_half) {
+                (true, true) => Rect::from_min_max(r.min, Pos2::new(r.center().x, r.max.y)),
+                (true, false) => Rect::from_min_max(Pos2::new(r.center().x, r.min.y), r.max),
+                (false, true) => Rect::from_min_max(r.min, Pos2::new(r.max.x, r.center().y)),
+                (false, false) => Rect::from_min_max(Pos2::new(r.min.x, r.center().y), r.max),
+            };
+            target = Some((area, before, hl));
+        } else if pos.x < screen.min.x + 90.0 {
+            target = Some((DockArea::Left, None, Rect::from_min_max(screen.min, Pos2::new(screen.min.x + 90.0, screen.max.y))));
+        } else if pos.x > screen.max.x - 90.0 {
+            target = Some((DockArea::Right, None, Rect::from_min_max(Pos2::new(screen.max.x - 90.0, screen.min.y), screen.max)));
+        } else if pos.y > screen.max.y - 110.0 {
+            target = Some((DockArea::Bottom, None, Rect::from_min_max(Pos2::new(screen.min.x, screen.max.y - 110.0), screen.max)));
+        }
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dock_drag")));
+        if let Some((_, _, r)) = target {
+            p.rect_filled(r, CornerRadius::same(6), Color32::from_rgba_unmultiplied(124, 92, 255, 70));
+            p.rect_stroke(r, CornerRadius::same(6), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        }
+        let label = Rect::from_min_size(pos + Vec2::new(12.0, 12.0), Vec2::new(160.0, 26.0));
+        p.rect_filled(label, CornerRadius::same(4), ACCENT);
+        p.text(label.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("⠿  {}", id.label()), egui::FontId::proportional(13.0), Color32::WHITE);
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.drag_dock = None;
+            if let Some((area, before, _)) = target {
+                self.move_dock(id, area, before);
+            }
+        }
+    }
+
+    /// Conecta o desconecta el chat según los canales configurados.
+    fn sync_chat(&mut self, ctx: &egui::Context) {
+        let cfg = self.shared.lock().cfg.chat.clone();
+        let want = (cfg.kick.trim().to_lowercase(), cfg.twitch.trim().to_lowercase());
+        let cur = self.chat.as_ref().map(|c| c.channels.clone());
+        let norm = (want.0.trim_start_matches('@').to_string(), want.1.trim_start_matches('#').to_string());
+        if cur.as_ref() != Some(&norm) {
+            self.chat = (!norm.0.is_empty() || !norm.1.is_empty()).then(|| {
+                let c = ctx.clone();
+                crate::chat::Chat::start(&norm.0, &norm.1, Arc::new(move || c.request_repaint()))
+            });
+        }
+    }
+
+    fn chat_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            dock_title(ui, "CHAT");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⚙").on_hover_text("Canales").clicked() {
+                    self.chat_edit = !self.chat_edit;
+                }
+            });
+        });
+        let empty = self.chat.is_none();
+        if self.chat_edit || empty {
+            let mut s = self.shared.lock();
+            let before = s.cfg.chat.clone();
+            egui::Grid::new("chat_cfg").num_columns(2).show(ui, |ui| {
+                ui.label("Kick");
+                ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.kick).hint_text("tu canal (como en kick.com/…)").desired_width(f32::INFINITY));
+                ui.end_row();
+                ui.label("Twitch");
+                ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.twitch).hint_text("canal (opcional)").desired_width(f32::INFINITY));
+                ui.end_row();
+            });
+            let changed = before != s.cfg.chat;
+            drop(s);
+            if changed {
+                self.mark_dirty();
+            }
+            ui.label(egui::RichText::new("Se conecta directo a Kick y Twitch: no necesita Casterlabs ni navegador. Solo lectura.").color(MUTED).size(11.0));
+            ui.separator();
+        }
+        let Some(chat) = &self.chat else { return };
+        let st = chat.state.lock();
+        for (p, s) in &st.status {
+            if !s.starts_with("conectado") {
+                ui.label(egui::RichText::new(format!("{}: {s}", p.tag())).color(MUTED).size(11.0));
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for m in &st.msgs {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let [r, g, b] = m.platform.color();
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(r, g, b));
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, m.platform.tag(), egui::FontId::proportional(10.0), Color32::BLACK);
+                    let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
+                    ui.label(egui::RichText::new(&m.user).strong().color(col));
+                    if m.event {
+                        ui.label(egui::RichText::new(&m.text).color(Color32::from_rgb(255, 210, 90)));
+                    } else {
+                        ui.label(&m.text);
+                    }
+                });
+            }
+        });
+    }
+
+    fn draw_dock(&mut self, ui: &mut egui::Ui, id: DockId) {
+        match id {
+            DockId::Casterlabs => self.casterlabs_panel(ui),
+            DockId::Chat => self.chat_panel(ui),
+            _ => {
+                egui::ScrollArea::vertical().id_salt(("dock", id)).auto_shrink([false, false]).show(ui, |ui| match id {
+                    DockId::Scenes => self.scenes_dock(ui),
+                    DockId::Sources => self.sources_dock(ui),
+                    DockId::Mixer => self.audio_dock(ui),
+                    DockId::Transition => self.transition_dock(ui),
+                    _ => self.controls_dock(ui),
+                });
+            }
+        }
+    }
+
+    /// Ventana de distribución: dónde va cada panel, orden, tamaño de la interfaz y vista previa.
+    fn layout_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut changed = false;
+        let mut restore = None;
+        let mut done = false;
+        let mut s = self.shared.lock();
+        egui::Window::new("🧩 Editando la distribución").open(&mut open).collapsible(true).resizable(false).default_width(380.0).default_pos([ctx.content_rect().center().x - 190.0, 52.0]).movable(true).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Arrastra cada panel por su barra y suéltalo donde quieras: junto a otro panel o en el borde izquierdo, derecho o inferior de la ventana. Los divisores cambian el tamaño.").color(MUTED));
+            ui.add_space(4.0);
+            let l = &mut s.cfg.layout;
+            let hidden: Vec<DockId> = l.docks.iter().filter(|d| d.area == DockArea::Hidden).map(|d| d.id).collect();
+            if !hidden.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Ocultos:");
+                    for id in hidden {
+                        if ui.button(format!("➕ {}", id.label())).on_hover_text("Mostrar abajo").clicked() {
+                            restore = Some(id);
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Tamaño de la interfaz");
+                changed |= ui.add(egui::Slider::new(&mut l.ui_scale, 0.7..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).changed();
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Restablecer").clicked() {
+                    *l = LayoutCfg::default();
+                    changed = true;
+                }
+                if ui.button("Compacta (pantalla pequeña)").clicked() {
+                    *l = LayoutCfg::compact();
+                    changed = true;
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Vista previa");
+                let set = &mut s.cfg.settings;
+                egui::ComboBox::from_id_salt("pv_fps")
+                    .selected_text(if set.preview_fps == 0 { "Desactivada".to_string() } else { format!("{} fps", set.preview_fps) })
+                    .show_ui(ui, |ui| {
+                        for f in [0u32, 15, 30, 60] {
+                            changed |= ui.selectable_value(&mut set.preview_fps, f, if f == 0 { "Desactivada".to_string() } else { format!("{f} fps") }).changed();
+                        }
+                    });
+            });
+            ui.label(egui::RichText::new("La vista previa no afecta a la emisión; bajarla ahorra GPU.").color(MUTED).size(11.0));
+            ui.add_space(4.0);
+            if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new("✔ Listo").strong()).fill(ACCENT)).clicked() {
+                done = true;
+            }
+        });
+        drop(s);
+        if let Some(id) = restore {
+            self.move_dock(id, DockArea::Bottom, None);
+        }
+        if done {
+            open = false;
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        if !open {
+            self.layout_open = false;
+        }
+    }
+
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.until > Instant::now());
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -40.0]).show(ctx, |ui| {
+            for t in &self.toasts {
+                egui::Frame::popup(ui.style()).stroke(Stroke::new(1.0, if t.error { LIVE } else { ACCENT })).show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(&t.text);
+                });
+                ui.add_space(6.0);
+            }
+        });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+impl eframe::App for App {
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        self.docks.place(output, ctx.pixels_per_point());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // fin de sesiones de salida
+        for e in self.outputs.poll_ended() {
+            let name = if e.kind == Kind::Stream { "La transmisión" } else { "La grabación" };
+            if e.expected {
+                let extra = e.file.map(|f| format!(" Archivo: {}", f.display())).unwrap_or_default();
+                self.toast(format!("{name} se detuvo.{extra}"), false);
+            } else {
+                let tail: Vec<String> = self.outputs.log.lock().iter().rev().filter(|l| l.level == Level::Error).take(2).map(|l| l.text.clone()).collect();
+                self.toast(format!("{name} terminó inesperadamente (código {:?}). {}", e.code, tail.join(" · ")), true);
+            }
+        }
+        self.auto_size();
+        if self.sources.lock().poll() {
+            self.sync_audio();
+        }
+        // si el panel web de Casterlabs está oculto, sus WebView se cierran (liberan memoria)
+        let dock_urls: Vec<String> = {
+            let s = self.shared.lock();
+            let shown = s.cfg.layout.docks.iter().any(|d| d.id == DockId::Casterlabs && d.area != DockArea::Hidden);
+            if shown { s.cfg.casterlabs.all_docks().into_iter().map(|d| d.url).collect() } else { Vec::new() }
+        };
+        self.docks.retain(&dock_urls);
+        self.prepare_stinger();
+        self.sync_chat(&ctx);
+
+        // atajos Ctrl+1..9
+        if self.dialog.is_none() {
+            let n = ui.input(|i| {
+                if !i.modifiers.ctrl {
+                    return None;
+                }
+                [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9]
+                    .iter()
+                    .position(|k| i.key_pressed(*k))
+            });
+            if let Some(n) = n {
+                let id = self.shared.lock().cfg.scenes.get(n).map(|s| s.id);
+                if let Some(id) = id {
+                    self.switch_scene(id);
+                }
+            }
+        }
+
+        let layout = self.shared.lock().cfg.layout.clone();
+        self.dock_rects.clear();
+        if (ctx.zoom_factor() - layout.ui_scale).abs() > 0.001 {
+            ctx.set_zoom_factor(layout.ui_scale);
+        }
+        egui::Panel::top("top").exact_size(40.0).show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt("top_scroll").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.top_bar(ui));
+        });
+        egui::Panel::bottom("status").exact_size(24.0).show(ui, |ui| self.status_bar(ui));
+        let in_area = |a: DockArea| -> Vec<DockPlace> { layout.docks.iter().filter(|d| d.area == a).copied().collect() };
+        let (bottom, left, right) = (in_area(DockArea::Bottom), in_area(DockArea::Left), in_area(DockArea::Right));
+        // límites para que nada se rompa en pantallas pequeñas
+        let screen = ui.max_rect();
+        let mut new_sizes = (layout.bottom_h, layout.left_w, layout.right_w);
+        if !bottom.is_empty() {
+            let max_h = (screen.height() - 220.0).max(120.0);
+            let r = egui::Panel::bottom("docks")
+                .resizable(true)
+                .default_size(layout.bottom_h.min(max_h))
+                .size_range(110.0..=max_h)
+                .show(ui, |ui| self.dock_area(ui, &bottom, true));
+            new_sizes.0 = r.response.rect.height();
+        }
+        if !left.is_empty() {
+            let max_w = (screen.width() * 0.4).max(180.0);
+            let r = egui::Panel::left("left_docks")
+                .resizable(true)
+                .default_size(layout.left_w.min(max_w))
+                .size_range(160.0..=max_w)
+                .show(ui, |ui| self.dock_area(ui, &left, false));
+            new_sizes.1 = r.response.rect.width();
+        }
+        if !right.is_empty() {
+            let max_w = (screen.width() * 0.45).max(200.0);
+            let r = egui::Panel::right("right_docks")
+                .resizable(true)
+                .default_size(layout.right_w.min(max_w))
+                .size_range(180.0..=max_w)
+                .show(ui, |ui| self.dock_area(ui, &right, false));
+            new_sizes.2 = r.response.rect.width();
+        }
+        if (new_sizes.0 - layout.bottom_h).abs() > 2.0 || (new_sizes.1 - layout.left_w).abs() > 2.0 || (new_sizes.2 - layout.right_w).abs() > 2.0 {
+            let mut s = self.shared.lock();
+            if !bottom.is_empty() {
+                s.cfg.layout.bottom_h = new_sizes.0;
+            }
+            if !left.is_empty() {
+                s.cfg.layout.left_w = new_sizes.1;
+            }
+            if !right.is_empty() {
+                s.cfg.layout.right_w = new_sizes.2;
+            }
+            drop(s);
+            self.mark_dirty();
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+
+        self.dialogs(&ctx);
+        if self.layout_open {
+            self.layout_dialog(&ctx);
+            self.dock_drag(&ctx);
+        } else {
+            self.drag_dock = None;
+        }
+        self.draw_toasts(&ctx);
+
+        if let Some(t) = self.save_due
+            && Instant::now() >= t
+        {
+            self.save_due = None;
+            let res = self.shared.lock().cfg.save();
+            if let Err(e) = res {
+                self.toast(format!("No se pudo guardar la configuración: {e}"), true);
+            }
+        }
+        if let Some(mut st) = self.selftest.take() {
+            let done = st.tick(self, &ctx);
+            if !done {
+                self.selftest = Some(st);
+            }
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.outputs.stop_all();
+        let _ = self.shared.lock().cfg.save();
+        self.sources.lock().stop_all();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+// ------------------------------------------------------------ helpers
+pub fn item_mut(c: &mut Config, id: u64, f: impl FnOnce(&mut Item)) {
+    if let Some(it) = c.scenes.iter_mut().flat_map(|s| s.items.iter_mut()).find(|i| i.id == id) {
+        f(it);
+    }
+}
+
+fn move_scene(c: &mut Config, dir: i32) {
+    if let Some(i) = c.scenes.iter().position(|s| s.id == c.active_scene) {
+        let j = i as i32 + dir;
+        if j >= 0 && (j as usize) < c.scenes.len() {
+            c.scenes.swap(i, j as usize);
+        }
+    }
+}
+
+/// Medidor estéreo de picos con escala -60…0 dBFS.
+fn meter(ui: &mut egui::Ui, level: [f32; 2], width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), Color32::from_gray(18));
+    let frac = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let zones = [
+        (-60.0, -20.0, Color32::from_rgb(46, 204, 113)),
+        (-20.0, -9.0, Color32::from_rgb(241, 196, 15)),
+        (-9.0, 0.0, Color32::from_rgb(231, 76, 60)),
+    ];
+    for (c, lv) in level.iter().enumerate() {
+        let y0 = rect.min.y + 1.5 + c as f32 * 6.0;
+        let v = frac(audio::to_db(*lv));
+        let seg = |x0: f32, x1: f32| Rect::from_min_max(Pos2::new(rect.min.x + x0 * width, y0), Pos2::new(rect.min.x + x1 * width, y0 + 5.0));
+        for (lo, hi, col) in zones {
+            let (a, b) = (frac(lo), frac(hi));
+            p.rect_filled(seg(a, b), CornerRadius::ZERO, col.gamma_multiply(0.15));
+            if v > a {
+                p.rect_filled(seg(a, b.min(v)), CornerRadius::ZERO, col);
+            }
+        }
+    }
+}
+
+fn text_editor(ui: &mut egui::Ui, st: &mut TextStyle) {
+    ui.label("Texto");
+    ui.add(egui::TextEdit::multiline(&mut st.text).desired_rows(3).desired_width(280.0));
+    ui.end_row();
+    ui.label("Fuente");
+    ui.horizontal(|ui| {
+        let cur = SYSTEM_FONTS
+            .iter()
+            .find(|f| f.1.eq_ignore_ascii_case(&st.font))
+            .map(|f| f.0.to_string())
+            .unwrap_or_else(|| std::path::Path::new(&st.font).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        egui::ComboBox::from_id_salt("font").selected_text(cur).width(180.0).show_ui(ui, |ui| {
+            for (label, file) in SYSTEM_FONTS {
+                ui.selectable_value(&mut st.font, file.to_string(), *label);
+            }
+        });
+        if ui.button("Otra…").clicked()
+            && let Some(p) = rfd::FileDialog::new().add_filter("Fuentes", &["ttf", "otf"]).pick_file()
+        {
+            st.font = p.to_string_lossy().into_owned();
+        }
+    });
+    ui.end_row();
+    ui.label("Tamaño");
+    ui.add(egui::DragValue::new(&mut st.size).range(6.0..=600.0).speed(1.0).suffix(" px"));
+    ui.end_row();
+    ui.label("Color");
+    ui.color_edit_button_srgba_unmultiplied(&mut st.color);
+    ui.end_row();
+    ui.label("Contorno");
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut st.outline).range(0.0..=40.0).speed(0.2).suffix(" px"));
+        ui.color_edit_button_srgba_unmultiplied(&mut st.outline_color);
+    });
+    ui.end_row();
+    ui.label("Fondo");
+    ui.horizontal(|ui| {
+        ui.color_edit_button_srgba_unmultiplied(&mut st.background);
+        ui.label(egui::RichText::new("margen").color(MUTED));
+        ui.add(egui::DragValue::new(&mut st.padding).range(0.0..=200.0).speed(0.5));
+    });
+    ui.end_row();
+    ui.label("Alineación");
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.align, TextAlign::Left, "Izq.");
+        ui.radio_value(&mut st.align, TextAlign::Center, "Centro");
+        ui.radio_value(&mut st.align, TextAlign::Right, "Der.");
+    });
+    ui.end_row();
+}
+
+fn dock_title(ui: &mut egui::Ui, t: &str) {
+    ui.label(egui::RichText::new(t).size(11.0).color(MUTED).strong());
+    ui.add_space(2.0);
+}
+
+fn section(ui: &mut egui::Ui, t: &str) {
+    ui.label(egui::RichText::new(t.to_uppercase()).size(11.0).color(MUTED).strong());
+    ui.end_row();
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) {
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(11.0).strong().color(Color32::WHITE));
+    });
+}
+
+fn big_button(ui: &mut egui::Ui, t: &str) -> egui::Response {
+    ui.add_sized([150.0, 60.0], egui::Button::new(t))
+}
+
+fn fmt_time(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+fn open_url(url: &str) {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+}
+
+/// Añade Segoe UI Symbol / Emoji de Windows como respaldo para los iconos.
+fn fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    for (name, file) in [("segoe-symbol", "seguisym.ttf"), ("segoe-emoji", "seguiemj.ttf")] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(name.into());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn style(ctx: &egui::Context) {
+    fonts(ctx);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(28, 31, 39);
+    v.window_fill = Color32::from_rgb(28, 31, 39);
+    v.extreme_bg_color = Color32::from_rgb(20, 22, 28);
+    v.selection.bg_fill = Color32::from_rgb(70, 52, 150);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 48, 64);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 39, 51);
+    // nada de sombras ni animaciones: menos trabajo para dibujar la interfaz
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.animation_time = 0.0;
+        s.scroll_animation = egui::style::ScrollAnimation::none();
+    });
+}
+
+// accesos usados por la prueba automática
+impl App {
+    pub fn shared_ref(&self) -> &SharedRef {
+        &self.shared
+    }
+    /// Importación sin diálogo (prueba automática). Nunca importa el destino de emisión.
+    pub fn import_obs_for_test(&mut self) -> Result<(String, Vec<String>), String> {
+        let inst = crate::obsimport::detect().ok_or("OBS no encontrado")?;
+        let r = crate::obsimport::import(&inst, inst.current_collection, Some(inst.current_profile))?;
+        let summary = r.summary();
+        let warnings = r.warnings.clone();
+        let st = ImportState { inst, coll: 0, prof: 0, analyzed: None, result: None, replace: true, audio: true, video: true, stream: false, docks: true };
+        let msg = self.apply_import(r, &st);
+        Ok((format!("{summary} → {msg}"), warnings))
+    }
+    pub fn switch_scene_named(&mut self, name: &str) -> bool {
+        let id = self.shared.lock().cfg.scenes.iter().find(|s| s.name == name).map(|s| s.id);
+        if let Some(id) = id {
+            self.switch_scene(id);
+        }
+        id.is_some()
+    }
+    pub fn outputs_stop_all(&mut self) {
+        self.outputs.stop_all();
+    }
+    pub fn source_debug(&self) -> Vec<(String, String)> {
+        let items: Vec<(u64, String)> = self.shared.lock().cfg.scenes.iter().flat_map(|s| s.items.iter().map(|i| (i.id, format!("{} [{}x{} en {},{}]", i.name, i.w, i.h, i.x, i.y)))).collect();
+        let src = self.sources.lock();
+        items
+            .into_iter()
+            .map(|(id, n)| {
+                let info = match src.feed(id) {
+                    Some(f) => format!("tamaño {:?} frames {} (llegados {}, usada hace {} ms) error {:?}", f.size(), f.frames.load(std::sync::atomic::Ordering::Relaxed), f.arrived.load(std::sync::atomic::Ordering::Relaxed), f.used_age_ms(), f.error.lock().clone()),
+                    None => "sin feed".into(),
+                };
+                (n, info)
+            })
+            .collect()
+    }
+    pub fn output_debug(&self) -> String {
+        let mut out = format!("perdidos en la app: {} · GPU {:?}", self.outputs.hub.dropped.load(std::sync::atomic::Ordering::Relaxed), *self.stats.lock());
+        for k in [Kind::Stream, Kind::Record] {
+            if let Some(s) = self.outputs.session(k) {
+                let st = s.stats.lock().clone();
+                out += &format!(" · {k:?}: fps {:.1} speed {} drop {} dup {}", st.fps, st.speed, st.drop, st.dup);
+            }
+        }
+        out
+    }
+    pub fn log_lines(&self) -> Vec<String> {
+        self.outputs.log.lock().iter().map(|l| l.text.clone()).collect()
+    }
+}
