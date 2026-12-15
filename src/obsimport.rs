@@ -711,8 +711,10 @@ fn monitor_ids() -> Vec<(usize, String, (u32, u32))> {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     use windows::core::HSTRING;
     let mut out = Vec::new();
-    for m in windows_capture::monitor::Monitor::enumerate().unwrap_or_default() {
-        let (Ok(index), Ok(dev)) = (m.index(), m.device_name()) else { continue };
+    // índice = posición en la enumeración (lo que usa Monitor::from_index), no el número de DISPLAY
+    for (i, m) in windows_capture::monitor::Monitor::enumerate().unwrap_or_default().into_iter().enumerate() {
+        let index = i + 1;
+        let Ok(dev) = m.device_name() else { continue };
         let size = (m.width().unwrap_or(1920), m.height().unwrap_or(1080));
         let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
         let id = if unsafe { EnumDisplayDevicesW(&HSTRING::from(dev.as_str()), 0, &mut dd, 1 /* EDD_GET_DEVICE_INTERFACE_NAME */) }.as_bool() {

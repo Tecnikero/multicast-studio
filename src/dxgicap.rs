@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_capture::dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationFormat, Error as DupError};
@@ -112,19 +113,113 @@ pub enum Target {
     Window { title: String, process: String },
 }
 
+/// Qué parte del monitor quiere una fuente.
+#[derive(Clone, Copy)]
+enum Crop {
+    Full,
+    /// Rectángulo en coordenadas de pantalla.
+    Rect(RECT),
+    /// Nada (ventana minimizada o fuera de la pantalla): se queda el último frame.
+    Hidden,
+}
+
+/// Una fuente suscrita a la duplicación de un monitor.
+struct Sub {
+    feed: Arc<Feed>,
+    crop: parking_lot::Mutex<Crop>,
+    stop: AtomicBool,
+}
+
+/// Windows solo deja duplicar cada monitor UNA vez por programa: todas las fuentes de un
+/// monitor (pantalla completa y ventanas/juegos que estén en él) comparten una duplicación.
+struct Hub {
+    subs: parking_lot::Mutex<Vec<Arc<Sub>>>,
+}
+
+static HUBS: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, Arc<Hub>>>> = std::sync::LazyLock::new(Default::default);
+
+fn subscribe(hmon: HMONITOR, sub: Arc<Sub>, fps: u32) {
+    let mut hubs = HUBS.lock();
+    let key = hmon.0 as isize;
+    if let Some(h) = hubs.get(&key) {
+        h.subs.lock().push(sub);
+        return;
+    }
+    let hub = Arc::new(Hub { subs: parking_lot::Mutex::new(vec![sub]) });
+    hubs.insert(key, hub.clone());
+    std::thread::Builder::new()
+        .name("captura-dxgi".into())
+        .spawn(move || hub_run(key, &hub, fps))
+        .expect("hilo de captura");
+}
+
 /// Arranca la captura. Devuelve la señal de parada.
 pub fn start(target: Target, fps: u32, feed: Arc<Feed>) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     std::thread::Builder::new()
-        .name("captura-dxgi".into())
-        .spawn(move || run(&target, fps, &feed, &s))
+        .name("captura-dxgi-fuente".into())
+        .spawn(move || match target {
+            Target::Monitor(i) => track_monitor(i, fps, &feed, &s),
+            Target::Window { title, process } => track_window(&title, &process, fps, &feed, &s),
+        })
         .expect("hilo de captura");
     stop
 }
 
-fn open(mon: Monitor, what: &str) -> Result<(DxgiDuplicationApi, RECT), String> {
-    let api = DxgiDuplicationApi::new_options(mon, &[DxgiDuplicationFormat::Bgra8, DxgiDuplicationFormat::Rgba8]).map_err(|e| format!("No se pudo capturar {what}: {e}"))?;
+fn track_monitor(index: usize, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
+    // el monitor puede no estar conectado todavía: reintentar
+    let hmon = loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        // compatibilidad: configuraciones viejas guardaban el número de DISPLAY (p. ej. 8)
+        let found = Monitor::from_index(index).or_else(|e| Monitor::enumerate().ok().and_then(|all| all.into_iter().find(|m| m.index().ok() == Some(index))).ok_or(e));
+        match found {
+            Ok(m) => break HMONITOR(m.as_raw_hmonitor()),
+            Err(e) => {
+                feed.set_error(format!("Pantalla {index} no encontrada: {e}"));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
+    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false) });
+    subscribe(hmon, sub.clone(), fps);
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    sub.stop.store(true, Ordering::Release);
+}
+
+/// Sigue la ventana: su posición (cada ~16 ms), si se minimiza, si cambia de monitor o si se
+/// cierra y vuelve a abrirse.
+fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        let Some(w) = crate::sources::find_window(title, process) else {
+            feed.set_error(format!("Ventana \"{title}\" no encontrada: ábrela (se reintenta sola)"));
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let hwnd = HWND(w.as_raw_hwnd());
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false) });
+        subscribe(hmon, sub.clone(), fps);
+        while !stop.load(Ordering::Acquire) {
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon {
+                    break; // se cerró o se movió a otro monitor: volver a empezar
+                }
+                *sub.crop.lock() = if IsIconic(hwnd).as_bool() { Crop::Hidden } else { client_rect(hwnd).map(Crop::Rect).unwrap_or(Crop::Hidden) };
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        sub.stop.store(true, Ordering::Release);
+    }
+}
+
+fn open(key: isize) -> Result<(DxgiDuplicationApi, RECT), String> {
+    let mon = Monitor::from_raw_hmonitor(key as *mut std::ffi::c_void);
+    let api = DxgiDuplicationApi::new_options(mon, &[DxgiDuplicationFormat::Bgra8, DxgiDuplicationFormat::Rgba8]).map_err(|e| format!("No se pudo capturar la pantalla: {e}"))?;
     let desc = unsafe { api.output().GetDesc() }.map_err(|e| e.message())?;
     Ok((api, desc.DesktopCoordinates))
 }
@@ -142,104 +237,85 @@ fn client_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-fn run(target: &Target, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
+/// Quita las fuentes paradas; si no queda ninguna, el hub se cierra (devuelve false).
+fn prune(key: isize, hub: &Hub) -> bool {
+    let mut hubs = HUBS.lock();
+    let mut subs = hub.subs.lock();
+    subs.retain(|s| !s.stop.load(Ordering::Acquire));
+    if subs.is_empty() {
+        hubs.remove(&key);
+        return false;
+    }
+    true
+}
+
+fn hub_run(key: isize, hub: &Hub, fps: u32) {
     let interval = Duration::from_micros(1_000_000 / fps.clamp(1, 120) as u64);
     let mut cursors: HashMap<isize, Option<CursorImg>> = HashMap::new();
     let mut scratch = Vec::new();
-    'reopen: while !stop.load(Ordering::Acquire) {
-        // ventana (si toca) y monitor a duplicar
-        let (hwnd, hmon) = match target {
-            Target::Monitor(_) => (None, None),
-            Target::Window { title, process } => match crate::sources::find_window(title, process) {
-                Some(w) => {
-                    let hwnd = HWND(w.as_raw_hwnd());
-                    (Some(hwnd), Some(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }))
-                }
-                None => {
-                    feed.set_error(format!("Ventana \"{title}\" no encontrada (se reintenta sola)"));
-                    std::thread::sleep(Duration::from_secs(2));
-                    continue;
-                }
-            },
-        };
-        let opened = match (target, hmon) {
-            (Target::Monitor(i), _) => Monitor::from_index(*i).map_err(|e| format!("Pantalla {i} no encontrada: {e}")).and_then(|m| open(m, &format!("la pantalla {i}"))),
-            (_, Some(h)) => open(Monitor::from_raw_hmonitor(h.0), "la ventana"),
-            _ => Err("sin monitor".into()),
-        };
-        let (mut api, origin) = match opened {
+    'reopen: while prune(key, hub) {
+        let (mut api, origin) = match open(key) {
             Ok(v) => v,
             Err(e) => {
-                feed.set_error(e);
+                for s in hub.subs.lock().iter() {
+                    s.feed.set_error(e.clone());
+                }
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
         };
         let is_bgra = api.format() == DxgiDuplicationFormat::Bgra8;
         let mut last = Instant::now() - interval;
-        while !stop.load(Ordering::Acquire) {
+        while prune(key, hub) {
             // limitar a los FPS del lienzo: DXGI acumula los cambios hasta el siguiente frame
             let wait = interval.saturating_sub(last.elapsed());
             if !wait.is_zero() {
                 std::thread::sleep(wait);
             }
-            // recorte de la ventana dentro del monitor (None = monitor entero)
-            let mut crop = None;
-            if let Some(hwnd) = hwnd {
-                unsafe {
-                    if !IsWindow(Some(hwnd)).as_bool() {
-                        continue 'reopen; // se cerró: buscarla otra vez
-                    }
-                    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon.unwrap_or_default() {
-                        continue 'reopen; // se movió a otro monitor
-                    }
-                    if IsIconic(hwnd).as_bool() {
-                        // minimizada: se queda el último frame
-                        let _ = api.acquire_next_frame(100);
-                        continue;
-                    }
-                }
-                let Some(r) = client_rect(hwnd) else { continue };
-                let x0 = (r.left.max(origin.left) - origin.left) as u32;
-                let y0 = (r.top.max(origin.top) - origin.top) as u32;
-                let x1 = (r.right.min(origin.right) - origin.left).max(0) as u32;
-                let y1 = (r.bottom.min(origin.bottom) - origin.top).max(0) as u32;
-                if x1 <= x0 + 1 || y1 <= y0 + 1 {
-                    let _ = api.acquire_next_frame(100);
-                    continue; // fuera de la pantalla
-                }
-                crop = Some((x0, y0, x1, y1));
-            }
             match api.acquire_next_frame(100) {
                 Ok(mut frame) => {
-                    if !feed.wanted() {
-                        continue;
-                    }
                     last = Instant::now();
-                    let buf = match crop {
-                        Some((x0, y0, x1, y1)) => frame.buffer_crop(x0, y0, x1, y1),
-                        None => frame.buffer(),
-                    };
-                    let Ok(buf) = buf else { continue };
-                    let (w, h) = (buf.width(), buf.height());
-                    let data = buf.as_nopadding_buffer(&mut scratch);
-                    if data.len() != (w * h * 4) as usize {
+                    let subs: Vec<Arc<Sub>> = hub.subs.lock().iter().filter(|s| s.feed.wanted()).cloned().collect();
+                    if subs.is_empty() {
                         continue;
                     }
-                    let mut px = data.to_vec();
-                    let (ox, oy) = crop.map(|c| (c.0 as i32, c.1 as i32)).unwrap_or((0, 0));
-                    unsafe {
-                        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
-                        if GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid() {
+                    let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+                    let cursor = unsafe { GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid() };
+                    let (mw, mh) = ((origin.right - origin.left) as u32, (origin.bottom - origin.top) as u32);
+                    for sub in subs {
+                        // recorte en coordenadas del monitor
+                        let (x0, y0, x1, y1) = match *sub.crop.lock() {
+                            Crop::Hidden => continue,
+                            Crop::Full => (0, 0, mw, mh),
+                            Crop::Rect(r) => (
+                                (r.left.max(origin.left) - origin.left) as u32,
+                                (r.top.max(origin.top) - origin.top) as u32,
+                                (r.right.min(origin.right) - origin.left).max(0) as u32,
+                                (r.bottom.min(origin.bottom) - origin.top).max(0) as u32,
+                            ),
+                        };
+                        if x1 <= x0 + 1 || y1 <= y0 + 1 {
+                            continue; // ventana fuera de la pantalla
+                        }
+                        let full = (x0, y0, x1, y1) == (0, 0, mw, mh);
+                        let buf = if full { frame.buffer() } else { frame.buffer_crop(x0, y0, x1, y1) };
+                        let Ok(buf) = buf else { continue };
+                        let (w, h) = (buf.width(), buf.height());
+                        let data = buf.as_nopadding_buffer(&mut scratch);
+                        if data.len() != (w * h * 4) as usize {
+                            continue;
+                        }
+                        let mut px = data.to_vec();
+                        if cursor {
                             let img = cursors.entry(ci.hCursor.0 as isize).or_insert_with(|| render_cursor(ci.hCursor));
                             if let Some(c) = img {
-                                let x = ci.ptScreenPos.x - origin.left - ox - c.hot.0;
-                                let y = ci.ptScreenPos.y - origin.top - oy - c.hot.1;
+                                let x = ci.ptScreenPos.x - origin.left - x0 as i32 - c.hot.0;
+                                let y = ci.ptScreenPos.y - origin.top - y0 as i32 - c.hot.1;
                                 blend_cursor(&mut px, w, h, is_bgra, c, x, y);
                             }
                         }
+                        sub.feed.publish(FrameData { width: w, height: h, rgba: px, fmt: if is_bgra { 1 } else { 0 } });
                     }
-                    feed.publish(FrameData { width: w, height: h, rgba: px, fmt: if is_bgra { 1 } else { 0 } });
                 }
                 Err(DupError::Timeout) => {}
                 Err(_) => {
@@ -249,6 +325,7 @@ fn run(target: &Target, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
                 }
             }
         }
+        return;
     }
 }
 
@@ -263,17 +340,29 @@ mod tests {
     fn window_capture_crops() {
         let mut np = std::process::Command::new("notepad.exe").spawn().expect("notepad");
         std::thread::sleep(Duration::from_millis(1500));
+        // como en una escena real: la pantalla entera Y la ventana a la vez (mismo monitor)
+        let screen = Arc::new(Feed::default());
         let feed = Arc::new(Feed::default());
+        let hmon = crate::sources::find_window("Bloc de notas", "notepad.exe").map(|w| unsafe { MonitorFromWindow(HWND(w.as_raw_hwnd()), MONITOR_DEFAULTTONEAREST) }).expect("ventana");
+        let idx = Monitor::enumerate().unwrap().iter().position(|m| m.as_raw_hmonitor() == hmon.0).expect("monitor") + 1;
+        let stop_s = start(Target::Monitor(idx), 30, screen.clone());
         let stop = start(Target::Window { title: "Bloc de notas".into(), process: "notepad.exe".into() }, 30, feed.clone());
-        let mut got = None;
+        let (mut got, mut got_s) = (None, None);
         for _ in 0..40 {
             feed.touch();
+            screen.touch();
             std::thread::sleep(Duration::from_millis(50));
             if let Some((_, f)) = feed.take_if_newer(0) {
                 got = Some(f);
             }
+            if let Some((_, f)) = screen.take_if_newer(0) {
+                got_s = Some(f);
+            }
         }
         stop.store(true, Ordering::Release);
+        stop_s.store(true, Ordering::Release);
+        let s = got_s.expect("sin frames de la pantalla");
+        println!("pantalla {}x{} · error {:?}", s.width, s.height, screen.error.lock().clone());
         let win = crate::sources::find_window("Bloc de notas", "notepad.exe").map(|w| HWND(w.as_raw_hwnd()));
         let r = win.and_then(client_rect);
         let _ = np.kill();

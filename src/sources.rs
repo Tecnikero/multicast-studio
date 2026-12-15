@@ -145,7 +145,7 @@ pub fn list_targets() -> Vec<CaptureTarget> {
     let mut out = Vec::new();
     if let Ok(monitors) = Monitor::enumerate() {
         for (i, m) in monitors.iter().enumerate() {
-            let idx = m.index().unwrap_or(i + 1);
+            let idx = i + 1; // posición (lo que usa Monitor::from_index), no el número de DISPLAY
             let name = m.name().unwrap_or_else(|_| format!("Pantalla {idx}"));
             let size = format!("{}×{}", m.width().unwrap_or(0), m.height().unwrap_or(0));
             out.push(CaptureTarget {
