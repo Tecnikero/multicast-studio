@@ -215,7 +215,7 @@ impl SelfTest {
             // tiempo extra en reposo tras importar (para medir consumo)
             t -= std::env::var("MCS_SELFTEST_IDLE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         }
-        if self.step >= 2 {
+        if self.step >= 3 {
             // tiempo extra emitiendo (para medir consumo al emitir)
             t -= std::env::var("MCS_SELFTEST_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         }
@@ -254,14 +254,16 @@ impl SelfTest {
                 let ok = app_shared(app).lock().cfg.destinations.iter().all(|d| !d.url().contains("://"));
                 if ok {
                     app.start_output(Kind::Stream);
-                    app.start_output(Kind::Record);
-                    self.log("emisión (a archivos) + grabación iniciadas");
+                    self.log("emisión (a archivos) iniciada");
                 } else {
                     self.log("ERROR: hay un destino de red; no se emite");
                 }
                 self.step = 2;
             }
             2 if t > 19.0 => {
+                // la grabación se une a mitad: comparte el codificador y empieza en un fotograma clave
+                app.start_output(Kind::Record);
+                self.log("grabación iniciada (codificador compartido)");
                 let ok = app.switch_scene_named("Charlando - Sin cámara");
                 self.log(format!("cambio a «Charlando - Sin cámara»: {ok}"));
                 self.step = 3;

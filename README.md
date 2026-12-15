@@ -13,7 +13,7 @@
 
 ## ¿Por qué?
 
-- **Multistream de verdad**: Twitch, YouTube, Kick, Facebook, TikTok, Trovo o tu propio servidor RTMP, **todos a la vez**. El vídeo se codifica **una sola vez** y se envía a cada destino; si uno se cae, los demás siguen.
+- **Multistream de verdad**: Twitch, YouTube, Kick, Facebook, TikTok, Trovo o tu propio servidor RTMP, **todos a la vez**. El vídeo se codifica **una sola vez** para todos los destinos y la grabación; si un destino se cae, los demás siguen.
 - **Ligero**: escrito en Rust, compone las escenas en la GPU y no gasta en lo que no se ve. En reposo, con una colección real de 12 overlays web, usa alrededor de **5 % de CPU**.
 - **Chat unificado**: los mensajes de Kick y Twitch en un solo panel, con la insignia de cada plataforma, el color de cada usuario y los eventos (suscripciones, regalos, hosts, follows) resaltados. Sin servicios intermedios ni cuentas extra.
 - **Trae tu configuración de OBS**: importa escenas, fuentes, audio, perfil de vídeo, destino y transición en un clic. Solo lee los archivos de OBS, nunca los modifica.
@@ -94,7 +94,7 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 | `sources.rs` | Ventanas, imágenes, texto, cámara y vídeo |
 | `stinger.rs` | Transición stinger con FFmpeg preparado de antemano |
 | `audio.rs` | Mezclador, remuestreo, puerta de ruido, limitador y medidores |
-| `output.rs` | Un proceso FFmpeg por salida; multistream con `tee` |
+| `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; cada salida solo copia los paquetes (multistream con `tee`) |
 | `chat.rs` | Chat nativo de Kick (Pusher) y Twitch (IRC por WebSocket) |
 | `obsimport.rs` | Importador de colecciones y perfiles de OBS |
 | `app.rs`, `config.rs` | Interfaz (egui) y configuración |
