@@ -240,7 +240,7 @@ impl Platform {
         match self {
             Platform::Twitch => "Clave en dashboard.twitch.tv → Configuración → Transmisión.",
             Platform::YouTube => "Clave en YouTube Studio → Emitir en directo.",
-            Platform::Kick => "Copia la Stream URL (rtmps://…) y la Stream Key de kick.com → Dashboard → Settings → Stream.",
+            Platform::Kick => "Copia la Stream URL (rtmps://…) y la Stream Key de kick.com → Dashboard → Settings → Stream. Si la URL no termina en /app, se añade sola.",
             Platform::Facebook => "Clave en Facebook → Live Producer → Usar clave de transmisión.",
             Platform::Trovo => "Clave en Trovo → Creator Studio → Stream Settings.",
             Platform::TikTok => "TikTok entrega URL de servidor y clave en LIVE Center (solo cuentas con acceso).",
@@ -277,8 +277,14 @@ impl Destination {
     }
     /// URL completa servidor/clave.
     pub fn url(&self) -> String {
-        let s = self.server.trim().trim_end_matches('/');
-        if self.key.trim().is_empty() { s.to_string() } else { format!("{}/{}", s, self.key.trim()) }
+        let mut s = self.server.trim().trim_end_matches('/').to_string();
+        // Kick (Amazon IVS) da el servidor sin ruta: OBS lo acepta, pero FFmpeg toma la primera
+        // parte de la ruta como «app» de RTMP y usaría la clave como app. IVS espera /app/<clave>.
+        let host_only = s.split_once("://").map(|(_, rest)| !rest.contains('/')).unwrap_or(false);
+        if host_only && (self.platform == Platform::Kick || s.contains("live-video.net")) {
+            s.push_str("/app");
+        }
+        if self.key.trim().is_empty() { s } else { format!("{}/{}", s, self.key.trim()) }
     }
 }
 
@@ -701,5 +707,27 @@ pub mod dpapi {
             let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
             String::from_utf8(bytes).ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn kick_url_gets_app() {
+        let mut d = Destination::new(Platform::Kick);
+        d.server = "rtmps://fa723fc1b171.global-contribute.live-video.net".into();
+        d.key = "sk_x".into();
+        assert_eq!(d.url(), "rtmps://fa723fc1b171.global-contribute.live-video.net/app/sk_x");
+        d.server = "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/".into();
+        assert_eq!(d.url(), "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_x");
+        let mut t = Destination::new(Platform::Twitch);
+        t.server = "rtmp://live.twitch.tv/app".into();
+        t.key = "k".into();
+        assert_eq!(t.url(), "rtmp://live.twitch.tv/app/k");
+        let mut f = Destination::new(Platform::Custom);
+        f.server = "C:/grabaciones/a.flv".into();
+        assert_eq!(f.url(), "C:/grabaciones/a.flv");
     }
 }
