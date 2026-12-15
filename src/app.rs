@@ -35,7 +35,7 @@ struct Drag {
 
 enum Dialog {
     AddSource { step: AddStep },
-    Properties { id: u64, name: String, opacity: f32, flip: bool, kind: SourceKind, cams: Vec<String> },
+    Properties { id: u64, name: String, opacity: f32, flip: bool, kind: SourceKind, cams: Vec<String>, targets: Vec<CaptureTarget> },
     Audio { src: AudioSource, is_new: bool, devices: Vec<DeviceInfo> },
     Destinations(Vec<Destination>),
     Settings(Box<Settings>),
@@ -1255,7 +1255,8 @@ impl App {
             let d0 = (it.name.clone(), it.opacity, it.flip_h);
             drop(s);
             let cams = if matches!(kind, SourceKind::Camera { .. }) { sources::list_cameras(&self.sources.lock().ffmpeg) } else { Vec::new() };
-            self.dialog = Some(Dialog::Properties { id, name: d0.0, opacity: d0.1, flip: d0.2, kind, cams });
+            let targets = if matches!(kind, SourceKind::Monitor { .. } | SourceKind::Window { .. }) { sources::list_targets() } else { Vec::new() };
+            self.dialog = Some(Dialog::Properties { id, name: d0.0, opacity: d0.1, flip: d0.2, kind, cams, targets });
         }
     }
 
@@ -1714,7 +1715,7 @@ impl App {
                     }
                 }
             }
-            Dialog::Properties { id, name, opacity, flip, kind, cams } => {
+            Dialog::Properties { id, name, opacity, flip, kind, cams, targets } => {
                 let id = *id;
                 let before = kind.clone();
                 let mut apply = false;
@@ -1736,6 +1737,27 @@ impl App {
                                 ui.end_row();
                             }
                             SourceKind::Text(st) => text_editor(ui, st),
+                            SourceKind::Monitor { .. } | SourceKind::Window { .. } => {
+                                ui.label("Capturar");
+                                ui.horizontal(|ui| {
+                                    let current = match &*kind {
+                                        SourceKind::Window { title, process } => format!("🗔 {title}  [{process}]"),
+                                        SourceKind::Monitor { index, name } => format!("🖥 Pantalla {index} — {name}"),
+                                        _ => String::new(),
+                                    };
+                                    egui::ComboBox::from_id_salt("captarget").selected_text(current).width(330.0).height(360.0).show_ui(ui, |ui| {
+                                        for t in targets.iter() {
+                                            if ui.selectable_label(t.kind == *kind, &t.label).clicked() {
+                                                *kind = t.kind.clone();
+                                            }
+                                        }
+                                    });
+                                    if ui.button("🔄").on_hover_text("Actualizar la lista (abre el juego primero)").clicked() {
+                                        *targets = sources::list_targets();
+                                    }
+                                });
+                                ui.end_row();
+                            }
                             SourceKind::Camera { device, width, height } => {
                                 ui.label("Cámara");
                                 egui::ComboBox::from_id_salt("cam").selected_text(device.as_str()).width(260.0).show_ui(ui, |ui| {
@@ -1820,7 +1842,6 @@ impl App {
                                 });
                                 ui.end_row();
                             }
-                            _ => {}
                         }
                     });
                     ui.add_space(8.0);
