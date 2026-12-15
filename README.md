@@ -23,7 +23,7 @@
 
 | | |
 |---|---|
-| **Fuentes** | Pantalla (DXGI, sin borde amarillo), ventana, cámara, imagen, color, texto (con contorno), vídeo/multimedia en bucle con su audio, páginas web y widgets de alertas (con transparencia y su propio audio) |
+| **Fuentes** | Pantalla y ventana/juego (DXGI, sin borde amarillo y con el cursor sin retraso), cámara, imagen, color, texto (con contorno), vídeo/multimedia en bucle con su audio, páginas web y widgets de alertas (con transparencia y su propio audio) |
 | **Escenas** | Escenas ilimitadas, grupos, mover/escalar arrastrando en la vista previa, atajos Ctrl+1…9 |
 | **Transiciones** | Corte, fundido y stinger (vídeo con transparencia, sin retraso al arrancar) |
 | **Audio** | Mezclador a 48 kHz: escritorio, micrófono y entradas extra; faders, silencio, puerta de ruido, limitador y medidores |
@@ -90,9 +90,9 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 | Módulo | Qué hace |
 |---|---|
 | `compositor.rs`, `compositor.wgsl` | Compone las escenas en la GPU (wgpu), hace las transiciones y convierte a NV12 en la GPU |
-| `dxgicap.rs` | Captura de pantalla con DXGI Desktop Duplication, cursor incluido |
+| `dxgicap.rs` | Captura de pantalla y de ventanas/juegos con DXGI Desktop Duplication (la ventana se recorta del monitor), cursor incluido |
 | `browser.rs`, `procaudio.rs` | Fuentes web con WebView2 + Windows Graphics Capture, y su audio por captura de proceso WASAPI |
-| `sources.rs` | Ventanas, imágenes, texto, cámara y vídeo |
+| `sources.rs` | Imágenes, texto, cámara y vídeo |
 | `stinger.rs` | Transición stinger con FFmpeg preparado de antemano |
 | `audio.rs` | Mezclador, remuestreo, puerta de ruido, limitador y medidores |
 | `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; cada salida solo copia los paquetes (multistream con `tee`) |

@@ -12,17 +12,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
-use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
-use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings,
-    SecondaryWindowSettings, Settings,
-};
 use windows_capture::window::Window;
-
-type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct FrameData {
     pub width: u32,
@@ -99,38 +90,6 @@ impl Feed {
     }
 }
 
-struct CaptureHandler {
-    feed: Arc<Feed>,
-    scratch: Vec<u8>,
-}
-
-impl GraphicsCaptureApiHandler for CaptureHandler {
-    type Flags = Arc<Feed>;
-    type Error = BoxErr;
-
-    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { feed: ctx.flags, scratch: Vec::new() })
-    }
-
-    fn on_frame_arrived(&mut self, frame: &mut Frame, _ctl: InternalCaptureControl) -> Result<(), Self::Error> {
-        if !self.feed.wanted() {
-            return Ok(()); // no está en pantalla: no copiar a la CPU
-        }
-        let (w, h) = (frame.width(), frame.height());
-        let fb = frame.buffer()?;
-        let data = fb.as_nopadding_buffer(&mut self.scratch);
-        if data.len() as u64 == w as u64 * h as u64 * 4 {
-            self.feed.publish(FrameData { width: w, height: h, rgba: data.to_vec(), fmt: 0 });
-        }
-        Ok(())
-    }
-
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.feed.set_error("La ventana capturada se cerró");
-        Ok(())
-    }
-}
-
 /// Proceso FFmpeg de una fuente (cámara o multimedia).
 struct Proc {
     stop: Arc<AtomicBool>,
@@ -139,7 +98,6 @@ struct Proc {
 }
 
 enum Running {
-    Capture(CaptureControl<CaptureHandler, BoxErr>),
     Process(Proc),
     Browser(crate::browser::BrowserSource),
     /// Captura de pantalla DXGI: la señal de parada.
@@ -183,38 +141,6 @@ pub struct CaptureTarget {
     pub label: String,
 }
 
-/// Arranca la captura probando primero los ajustes de Windows 11 (sin borde amarillo y con
-/// límite de FPS) y, si el sistema no los admite (Windows 10), los valores por defecto.
-fn start_capture<T>(item: T, interval: Duration, feed: Arc<Feed>, what: &str) -> Option<Running>
-where
-    T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + Clone + 'static,
-{
-    let attempts = [
-        (DrawBorderSettings::WithoutBorder, MinimumUpdateIntervalSettings::Custom(interval)),
-        (DrawBorderSettings::Default, MinimumUpdateIntervalSettings::Custom(interval)),
-        (DrawBorderSettings::Default, MinimumUpdateIntervalSettings::Default),
-    ];
-    let mut last = String::new();
-    for (border, min_interval) in attempts {
-        let settings = Settings::new(
-            item.clone(),
-            CursorCaptureSettings::WithCursor,
-            border,
-            SecondaryWindowSettings::Default,
-            min_interval,
-            DirtyRegionSettings::Default,
-            ColorFormat::Rgba8,
-            feed.clone(),
-        );
-        match CaptureHandler::start_free_threaded(settings) {
-            Ok(ctl) => return Some(Running::Capture(ctl)),
-            Err(e) => last = format!("{e:?}"),
-        }
-    }
-    feed.set_error(format!("No se pudo capturar {what}: {last}"));
-    None
-}
-
 pub fn list_targets() -> Vec<CaptureTarget> {
     let mut out = Vec::new();
     if let Ok(monitors) = Monitor::enumerate() {
@@ -244,7 +170,7 @@ pub fn list_targets() -> Vec<CaptureTarget> {
     out
 }
 
-fn find_window(title: &str, process: &str) -> Option<Window> {
+pub fn find_window(title: &str, process: &str) -> Option<Window> {
     if let Ok(w) = Window::from_name(title) {
         return Some(w);
     }
@@ -346,12 +272,6 @@ impl SourceManager {
 
     fn stop_entry(&self, e: Entry) {
         match e.running {
-            Some(Running::Capture(ctl)) => {
-                // detener en segundo plano: `stop` espera al hilo de captura
-                std::thread::spawn(move || {
-                    let _ = ctl.stop();
-                });
-            }
             Some(Running::Dxgi(stop)) => stop.store(true, Ordering::Release),
             Some(Running::Process(p)) => {
                 p.stop.store(true, Ordering::Release);
@@ -367,17 +287,14 @@ impl SourceManager {
     }
 
     fn start(&self, id: u64, kind: &SourceKind, feed: Arc<Feed>) -> Option<Running> {
-        let interval = Duration::from_micros(1_000_000 / self.fps.max(1) as u64);
         match kind {
             // DXGI Desktop Duplication: sin borde amarillo y solo trabaja cuando la pantalla cambia
-            SourceKind::Monitor { index, .. } => Some(Running::Dxgi(crate::dxgicap::start(*index, self.fps, feed))),
-            SourceKind::Window { title, process } => match find_window(title, process) {
-                Some(win) => start_capture(win, interval, feed, "la ventana"),
-                None => {
-                    feed.set_error(format!("Ventana \"{title}\" no encontrada"));
-                    None
-                }
-            },
+            SourceKind::Monitor { index, .. } => Some(Running::Dxgi(crate::dxgicap::start(crate::dxgicap::Target::Monitor(*index), self.fps, feed))),
+            // ventanas y juegos: también DXGI, recortando el área de la ventana (la captura de
+            // ventana de Windows pone borde amarillo en Windows 10 y dibuja el cursor con retraso)
+            SourceKind::Window { title, process } => {
+                Some(Running::Dxgi(crate::dxgicap::start(crate::dxgicap::Target::Window { title: title.clone(), process: process.clone() }, self.fps, feed)))
+            }
             SourceKind::Image { path } => {
                 let path = path.clone();
                 std::thread::spawn(move || match image::open(&path) {
