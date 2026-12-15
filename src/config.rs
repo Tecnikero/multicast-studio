@@ -408,6 +408,31 @@ pub struct Config {
     pub audio: AudioConfig,
     pub layout: LayoutCfg,
     pub chat: ChatCfg,
+    pub hotkeys: Vec<Hotkey>,
+}
+
+/// Qué hace un atajo de teclado global.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum HotkeyAction {
+    /// Cambiar a la escena con este id.
+    Scene(u64),
+    /// Silenciar / activar la entrada de audio con este id (`MASTER_ID` = salida general).
+    Mute(u64),
+    Stream,
+    Record,
+}
+
+/// Id de «Master» en `HotkeyAction::Mute`.
+pub const MASTER_ID: u64 = u64::MAX;
+
+/// Combinación de teclas (`key` = código de tecla virtual de Windows).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hotkey {
+    pub action: HotkeyAction,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: u32,
 }
 
 /// Chat nativo: canales a leer (vacío = no conectar).
@@ -576,6 +601,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             layout: LayoutCfg::default(),
             chat: ChatCfg::default(),
+            hotkeys: Vec::new(),
         }
     }
 }

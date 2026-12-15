@@ -1,7 +1,7 @@
 //! Interfaz (egui): vista previa editable, escenas, fuentes, destinos, ajustes y controles.
 
 use crate::audio::{self, DeviceInfo, Mixer};
-use crate::config::{DockArea, DockId, DockPlace, LayoutCfg, 
+use crate::config::{Hotkey, HotkeyAction, MASTER_ID, DockArea, DockId, DockPlace, LayoutCfg, 
     AudioKind, AudioSource, BROWSER_AUDIO_ID, CasterlabsConfig, Config, Destination, DockCfg, Encoder, Fader, Item, Platform, SYSTEM_FONTS, Scene, Settings, SourceKind,
     TextAlign, TextStyle, Transition, new_id,
 };
@@ -109,6 +109,10 @@ pub struct App {
     drag_dock: Option<DockId>,
     chat: Option<crate::chat::Chat>,
     chat_edit: bool,
+    hotkeys: crate::hotkeys::Hotkeys,
+    hk_open: bool,
+    /// Atajo que se está asignando (esperando la tecla).
+    hk_capture: Option<HotkeyAction>,
     /// Rectángulos de los paneles del último frame (para soltar).
     dock_rects: Vec<(DockId, DockArea, Rect)>,
 }
@@ -182,13 +186,145 @@ impl App {
             drag_dock: None,
             chat: None,
             chat_edit: false,
+            hotkeys: {
+                let c = cc.egui_ctx.clone();
+                crate::hotkeys::Hotkeys::start(move || c.request_repaint())
+            },
+            hk_open: false,
+            hk_capture: None,
             dock_rects: Vec::new(),
         };
         app.sync_sources();
+        let keys = app.shared.lock().cfg.hotkeys.clone();
+        app.hotkeys.set(&keys);
         if !app.encoders.0 {
             app.toast("No se encontró FFmpeg. Instálalo (winget install ffmpeg) o indica su ruta en Ajustes.", true);
         }
         app
+    }
+
+    // ------------------------------------------------------------ atajos de teclado
+    fn run_hotkeys(&mut self) {
+        for a in self.hotkeys.poll() {
+            match a {
+                HotkeyAction::Scene(id) => self.switch_scene(id),
+                HotkeyAction::Mute(id) => {
+                    self.with_cfg(|c| {
+                        if id == MASTER_ID {
+                            c.audio.master.muted = !c.audio.master.muted;
+                        } else if let Some(x) = c.audio.sources.iter_mut().find(|x| x.id == id) {
+                            x.fader.muted = !x.fader.muted;
+                        }
+                    });
+                    self.sync_audio();
+                }
+                HotkeyAction::Stream => {
+                    if self.outputs.is_active(Kind::Stream) {
+                        self.outputs.stop(Kind::Stream);
+                    } else {
+                        self.start_output(Kind::Stream);
+                    }
+                }
+                HotkeyAction::Record => {
+                    if self.outputs.is_active(Kind::Record) {
+                        self.outputs.stop(Kind::Record);
+                    } else {
+                        self.start_output(Kind::Record);
+                    }
+                }
+            }
+        }
+    }
+
+    fn hotkeys_window(&mut self, ctx: &egui::Context) {
+        if !self.hk_open {
+            return;
+        }
+        // tecla pulsada mientras se asigna
+        if let Some(action) = self.hk_capture {
+            let got = ctx.input(|i| {
+                for e in &i.events {
+                    if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                        return Some((*key, *modifiers));
+                    }
+                }
+                None
+            });
+            if let Some((key, m)) = got {
+                match key {
+                    egui::Key::Escape => self.hk_capture = None,
+                    egui::Key::Backspace => {
+                        self.with_cfg(|c| c.hotkeys.retain(|h| h.action != action));
+                        self.hk_capture = None;
+                    }
+                    _ => {
+                        if let Some(vk) = crate::hotkeys::vk_of(key) {
+                            let hk = Hotkey { action, ctrl: m.ctrl, alt: m.alt, shift: m.shift, key: vk };
+                            self.with_cfg(|c| {
+                                // una combinación solo puede hacer una cosa
+                                c.hotkeys.retain(|h| h.action != action && (h.ctrl, h.alt, h.shift, h.key) != (hk.ctrl, hk.alt, hk.shift, hk.key));
+                                c.hotkeys.push(hk);
+                            });
+                            self.hk_capture = None;
+                        }
+                    }
+                }
+                if self.hk_capture.is_none() {
+                    let keys = self.shared.lock().cfg.hotkeys.clone();
+                    self.hotkeys.set(&keys);
+                }
+            }
+        }
+        let (rows, keys) = {
+            let s = self.shared.lock();
+            let mut rows: Vec<(String, HotkeyAction)> = vec![
+                ("Iniciar / detener emisión".into(), HotkeyAction::Stream),
+                ("Iniciar / detener grabación".into(), HotkeyAction::Record),
+            ];
+            rows.extend(s.cfg.scenes.iter().map(|sc| (format!("Escena: {}", sc.name), HotkeyAction::Scene(sc.id))));
+            rows.extend(s.cfg.audio.sources.iter().map(|a| (format!("Silenciar: {}", a.name), HotkeyAction::Mute(a.id))));
+            rows.push(("Silenciar: Master".into(), HotkeyAction::Mute(MASTER_ID)));
+            (rows, s.cfg.hotkeys.clone())
+        };
+        let failed = self.hotkeys.failed.lock().clone();
+        let mut open = true;
+        let mut clear = None;
+        egui::Window::new("⌨ Atajos de teclado").open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Funcionan en todo Windows, también jugando. Pulsa un botón y luego la combinación (Esc cancela, Retroceso borra).").color(MUTED));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                egui::Grid::new("atajos").num_columns(3).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                    for (name, action) in &rows {
+                        ui.label(name);
+                        let idx = keys.iter().position(|h| h.action == *action);
+                        let text = if self.hk_capture == Some(*action) {
+                            "Pulsa una tecla…".to_string()
+                        } else {
+                            idx.map(|i| crate::hotkeys::label(&keys[i])).unwrap_or_else(|| "Ninguno".into())
+                        };
+                        let busy = idx.is_some_and(|i| failed.contains(&i));
+                        let b = ui.add_sized([170.0, 20.0], egui::Button::new(if busy { format!("⚠ {text}") } else { text }));
+                        let b = if busy { b.on_hover_text("Otro programa ya usa esta combinación: elige otra") } else { b };
+                        if b.clicked() {
+                            self.hk_capture = Some(*action);
+                        }
+                        if idx.is_some() && ui.small_button("✕").on_hover_text("Quitar").clicked() {
+                            clear = Some(*action);
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        if let Some(a) = clear {
+            self.with_cfg(|c| c.hotkeys.retain(|h| h.action != a));
+            let keys = self.shared.lock().cfg.hotkeys.clone();
+            self.hotkeys.set(&keys);
+        }
+        if !open {
+            self.hk_open = false;
+            self.hk_capture = None;
+        }
     }
 
     // ------------------------------------------------------------ utilidades
@@ -467,6 +603,10 @@ impl App {
                 if ui.button("⚙ Ajustes").clicked() {
                     let s = self.shared.lock().cfg.settings.clone();
                     self.dialog = Some(Dialog::Settings(Box::new(s)));
+                }
+                if ui.button("⌨ Atajos").on_hover_text("Atajos de teclado globales: funcionan aunque estés en el juego").clicked() {
+                    self.hk_open = !self.hk_open;
+                    self.hk_capture = None;
                 }
                 if ui.button("🧩 Distribución").on_hover_text("Activa la edición: arrastra los paneles a donde quieras").clicked() {
                     self.layout_open = !self.layout_open;
@@ -2557,9 +2697,10 @@ impl eframe::App for App {
         self.docks.retain(&dock_urls);
         self.prepare_stinger();
         self.sync_chat(&ctx);
+        self.run_hotkeys();
 
         // atajos Ctrl+1..9
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && self.hk_capture.is_none() {
             let n = ui.input(|i| {
                 if !i.modifiers.ctrl {
                     return None;
@@ -2634,6 +2775,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
 
         self.dialogs(&ctx);
+        self.hotkeys_window(&ctx);
         if self.layout_open {
             self.layout_dialog(&ctx);
             self.dock_drag(&ctx);
@@ -2839,6 +2981,13 @@ impl App {
         let msg = self.apply_import(r, &st);
         Ok((format!("{summary} → {msg}"), warnings))
     }
+    pub fn open_hotkeys_for_test(&mut self) {
+        self.hk_open = true;
+    }
+    pub fn close_hotkeys_for_test(&mut self) {
+        self.hk_open = false;
+    }
+
     pub fn switch_scene_named(&mut self, name: &str) -> bool {
         let id = self.shared.lock().cfg.scenes.iter().find(|s| s.name == name).map(|s| s.id);
         if let Some(id) = id {

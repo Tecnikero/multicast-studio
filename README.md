@@ -29,6 +29,7 @@
 | **Audio** | Mezclador a 48 kHz: escritorio, micrófono y entradas extra; faders, silencio, puerta de ruido, limitador y medidores |
 | **Salida** | Emisión a varios destinos y grabación local a la vez; NVENC, Intel QuickSync, AMD AMF o x264 (se prueba al arrancar y, si el elegido falla, usa el mejor que funcione) |
 | **Chat** | Kick y Twitch en vivo, de solo lectura |
+| **Atajos globales** | Cambiar de escena, silenciar cualquier entrada de audio o el master, e iniciar/detener emisión y grabación con el teclado, aunque estés jugando a pantalla completa (⌨ Atajos) |
 | **Seguridad** | Las claves de emisión se guardan cifradas con DPAPI de Windows y nunca aparecen en los registros |
 
 ## Requisitos
@@ -95,6 +96,7 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 | `stinger.rs` | Transición stinger con FFmpeg preparado de antemano |
 | `audio.rs` | Mezclador, remuestreo, puerta de ruido, limitador y medidores |
 | `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; cada salida solo copia los paquetes (multistream con `tee`) |
+| `hotkeys.rs` | Atajos de teclado globales (RegisterHotKey) |
 | `chat.rs` | Chat nativo de Kick (Pusher) y Twitch (IRC por WebSocket) |
 | `obsimport.rs` | Importador de colecciones y perfiles de OBS |
 | `app.rs`, `config.rs` | Interfaz (egui) y configuración |

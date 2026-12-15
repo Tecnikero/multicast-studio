@@ -264,6 +264,7 @@ impl SelfTest {
                 // la grabación se une a mitad: comparte el codificador y empieza en un fotograma clave
                 app.start_output(Kind::Record);
                 self.log("grabación iniciada (codificador compartido)");
+                app.open_hotkeys_for_test();
                 let ok = app.switch_scene_named("Charlando - Sin cámara");
                 self.log(format!("cambio a «Charlando - Sin cámara»: {ok}"));
                 self.step = 3;
@@ -281,6 +282,7 @@ impl SelfTest {
                 self.step = 4;
             }
             4 if t > 26.0 => {
+                app.close_hotkeys_for_test();
                 let ok = app.switch_scene_named("Escritorio");
                 self.log(format!("cambio a «Escritorio»: {ok}"));
                 // como si se arrastrara: mezclador a la derecha, Casterlabs a la izquierda

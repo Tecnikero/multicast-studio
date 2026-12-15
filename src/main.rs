@@ -9,6 +9,7 @@ mod compositor;
 mod config;
 mod docks;
 mod dxgicap;
+mod hotkeys;
 mod obsimport;
 mod output;
 mod procaudio;
