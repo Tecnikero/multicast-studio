@@ -31,7 +31,7 @@
 | **Chat** | Kick y Twitch en vivo, de solo lectura |
 | **Atajos globales** | Cambiar de escena, silenciar cualquier entrada de audio o el master, e iniciar/detener emisión y grabación con el teclado, aunque estés jugando a pantalla completa (⌨ Atajos) |
 | **Seguridad** | Las claves de emisión se guardan cifradas con DPAPI de Windows y nunca aparecen en los registros |
-| **Registro** | Cada día se guarda en `%APPDATA%\\MultiCastStudio\\logs` (10 días), incluido el motivo si la app se cierra por un fallo |
+| **Registro** | Cada día se guarda en `%APPDATA%\MultiCastStudio\logs` (10 días), incluido el motivo si la app se cierra por un fallo |
 
 ## Requisitos
 
