@@ -1189,6 +1189,11 @@ fn timestamp() -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}")
 }
 
+/// Hora local HH:MM.
+pub fn clock_hm() -> String {
+    chrono_now()[..5].to_string()
+}
+
 fn chrono_now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (_, _, _, h, mi, s) = civil(secs as i64 + local_offset_secs());

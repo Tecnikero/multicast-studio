@@ -465,10 +465,11 @@ pub enum DockId {
     Controls,
     Casterlabs,
     Chat,
+    Events,
 }
 
 impl DockId {
-    pub const ALL: [DockId; 7] = [DockId::Scenes, DockId::Sources, DockId::Mixer, DockId::Transition, DockId::Controls, DockId::Chat, DockId::Casterlabs];
+    pub const ALL: [DockId; 8] = [DockId::Scenes, DockId::Sources, DockId::Mixer, DockId::Transition, DockId::Controls, DockId::Events, DockId::Chat, DockId::Casterlabs];
     pub fn label(self) -> &'static str {
         match self {
             DockId::Scenes => "Escenas",
@@ -478,6 +479,7 @@ impl DockId {
             DockId::Controls => "Controles",
             DockId::Casterlabs => "Casterlabs (web)",
             DockId::Chat => "Chat",
+            DockId::Events => "Eventos",
         }
     }
 }
@@ -521,7 +523,8 @@ impl Default for LayoutCfg {
                 b(DockId::Mixer, 0.34),
                 b(DockId::Transition, 0.11),
                 b(DockId::Controls, 0.18),
-                DockPlace { id: DockId::Chat, area: DockArea::Right, weight: 1.0 },
+                DockPlace { id: DockId::Events, area: DockArea::Right, weight: 0.4 },
+                DockPlace { id: DockId::Chat, area: DockArea::Right, weight: 0.6 },
                 // la versión web gasta mucha más memoria: oculta salvo que la pidas
                 DockPlace { id: DockId::Casterlabs, area: DockArea::Hidden, weight: 1.0 },
             ],
@@ -545,7 +548,8 @@ impl LayoutCfg {
                 p(DockId::Mixer, DockArea::Bottom, 0.7),
                 p(DockId::Controls, DockArea::Bottom, 0.3),
                 p(DockId::Transition, DockArea::Right, 0.25),
-                p(DockId::Chat, DockArea::Right, 0.75),
+                p(DockId::Events, DockArea::Right, 0.3),
+                p(DockId::Chat, DockArea::Right, 0.45),
                 p(DockId::Casterlabs, DockArea::Hidden, 1.0),
             ],
             bottom_h: 170.0,
@@ -564,6 +568,14 @@ impl LayoutCfg {
                 self.docks[i].area = DockArea::Hidden;
             }
             self.docks.insert(at.unwrap_or(self.docks.len()), DockPlace { id: DockId::Chat, area, weight: 1.0 });
+        }
+        // configuraciones anteriores al panel de eventos: va encima del chat, en su misma zona
+        if !self.docks.iter().any(|d| d.id == DockId::Events)
+            && let Some(i) = self.docks.iter().position(|d| d.id == DockId::Chat)
+        {
+            let (area, w) = (self.docks[i].area, self.docks[i].weight);
+            self.docks[i].weight = w * 0.6;
+            self.docks.insert(i, DockPlace { id: DockId::Events, area, weight: w * 0.4 });
         }
         for id in DockId::ALL {
             if !self.docks.iter().any(|d| d.id == id) {

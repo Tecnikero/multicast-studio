@@ -109,6 +109,10 @@ pub struct App {
     drag_dock: Option<DockId>,
     chat: Option<crate::chat::Chat>,
     chat_edit: bool,
+    /// Tipos de evento ocultos en el panel Eventos.
+    ev_hidden: std::collections::HashSet<crate::chat::EventKind>,
+    /// Eventos de ejemplo (botón «Probar»).
+    ev_demo: Vec<crate::chat::ChatEvent>,
     hotkeys: crate::hotkeys::Hotkeys,
     hk_open: bool,
     /// Atajo que se está asignando (esperando la tecla).
@@ -187,6 +191,8 @@ impl App {
             drag_dock: None,
             chat: None,
             chat_edit: false,
+            ev_hidden: Default::default(),
+            ev_demo: Vec::new(),
             hotkeys: {
                 let c = cc.egui_ctx.clone();
                 crate::hotkeys::Hotkeys::start(move || c.request_repaint())
@@ -2579,20 +2585,136 @@ impl App {
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, m.platform.tag(), egui::FontId::proportional(10.0), Color32::BLACK);
                     let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
                     ui.label(egui::RichText::new(&m.user).strong().color(col));
-                    if m.event {
-                        ui.label(egui::RichText::new(&m.text).color(Color32::from_rgb(255, 210, 90)));
-                    } else {
-                        ui.label(&m.text);
-                    }
+                    ui.label(&m.text);
                 });
             }
         });
+    }
+
+    /// Panel de eventos (follows, subs, regalos, raids, bits…), aparte del chat, en tarjetas.
+    fn events_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::chat::{ChatEvent, EventKind, Platform as CP};
+        ui.horizontal(|ui| {
+            dock_title(ui, "EVENTOS");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("🗑").on_hover_text("Vaciar la lista").clicked() {
+                    self.ev_demo.clear();
+                    if let Some(c) = &self.chat {
+                        c.state.lock().events.clear();
+                    }
+                }
+                if ui.small_button("Probar").on_hover_text("Añade eventos de ejemplo para ver cómo se ven").clicked() {
+                    let mk = |p, k, u: &str, d: &str, m: &str| {
+                        let mut e = ChatEvent::new(p, k, u, d);
+                        e.message = m.into();
+                        e
+                    };
+                    self.ev_demo.extend([
+                        mk(CP::Kick, EventKind::Follow, "PepeGamer", "te sigue", ""),
+                        mk(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses", "¡seis meses ya! 🎉"),
+                        mk(CP::Kick, EventKind::Gift, "ElRico", "regaló 5 suscripciones", ""),
+                        mk(CP::Twitch, EventKind::Raid, "StreamerAmigo", "te raidea con 48 espectadores", ""),
+                        mk(CP::Twitch, EventKind::Bits, "Leo", "envió 500 bits", "toma pa'l café"),
+                        mk(CP::Kick, EventKind::Reward, "Sofi", "canjeó «Elige la música»", "pon algo de reggaetón"),
+                    ]);
+                }
+            });
+        });
+        // filtros por tipo
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for k in EventKind::ALL {
+                let on = !self.ev_hidden.contains(&k);
+                let [r, g, b] = k.color();
+                let col = if on { Color32::from_rgb(r, g, b) } else { Color32::from_gray(90) };
+                let btn = egui::Button::new(egui::RichText::new(k.icon()).color(col).size(13.0))
+                    .fill(if on { Color32::from_rgba_unmultiplied(r, g, b, 28) } else { Color32::TRANSPARENT })
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(24.0, 20.0));
+                if ui.add(btn).on_hover_text(format!("{} ({})", k.label(), if on { "visibles: clic para ocultar" } else { "ocultos: clic para mostrar" })).clicked() {
+                    if on {
+                        self.ev_hidden.insert(k);
+                    } else {
+                        self.ev_hidden.remove(&k);
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let mut list: Vec<ChatEvent> = self.chat.as_ref().map(|c| c.state.lock().events.iter().cloned().collect()).unwrap_or_default();
+        list.extend(self.ev_demo.iter().cloned());
+        list.sort_by_key(|e| std::cmp::Reverse(e.born));
+        list.retain(|e| !self.ev_hidden.contains(&e.kind));
+        if list.is_empty() {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("🔔").size(26.0).color(Color32::from_gray(80)));
+                ui.label(egui::RichText::new("Aquí aparecerán seguidores, suscripciones, regalos, raids y bits de Kick y Twitch.").color(MUTED).size(11.5));
+                if self.chat.is_none() {
+                    ui.label(egui::RichText::new("Pon tu canal en el panel Chat (⚙) para recibirlos.").color(MUTED).size(11.5));
+                }
+            });
+            return;
+        }
+        let mut glowing = false;
+        egui::ScrollArea::vertical().id_salt("events_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for e in &list {
+                let [r, g, b] = e.kind.color();
+                let kc = Color32::from_rgb(r, g, b);
+                // recién llegado: brilla unos segundos
+                let age = e.born.elapsed().as_secs_f32();
+                let glow = (1.0 - age / 4.0).clamp(0.0, 1.0);
+                glowing |= glow > 0.0;
+                let fill = Color32::from_rgba_unmultiplied(r, g, b, (14.0 + 40.0 * glow) as u8);
+                let resp = egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, (50.0 + 150.0 * glow) as u8)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 6 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            // icono en un círculo del color del tipo
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 15.0, Color32::from_rgba_unmultiplied(r, g, b, 60));
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e.kind.icon(), egui::FontId::proportional(15.0), kc);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(egui::RichText::new(&e.user).strong().size(13.5).color(Color32::WHITE));
+                                    let [pr, pg, pb] = e.platform.color();
+                                    let (br, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                    ui.painter().rect_filled(br, CornerRadius::same(3), Color32::from_rgb(pr, pg, pb));
+                                    ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, e.platform.tag(), egui::FontId::proportional(9.5), Color32::BLACK);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(egui::RichText::new(&e.time).size(10.5).color(MUTED));
+                                    });
+                                });
+                                ui.label(egui::RichText::new(&e.detail).size(12.0).color(kc));
+                                if !e.message.is_empty() {
+                                    ui.label(egui::RichText::new(format!("“{}”", e.message)).italics().size(11.5).color(Color32::from_gray(200)));
+                                }
+                            });
+                        });
+                    })
+                    .response;
+                // franja del color del tipo a la izquierda
+                let st = egui::Rect::from_min_size(resp.rect.min + Vec2::new(1.0, 6.0), Vec2::new(3.0, resp.rect.height() - 12.0));
+                ui.painter().rect_filled(st, CornerRadius::same(2), kc);
+            }
+        });
+        if glowing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
     fn draw_dock(&mut self, ui: &mut egui::Ui, id: DockId) {
         match id {
             DockId::Casterlabs => self.casterlabs_panel(ui),
             DockId::Chat => self.chat_panel(ui),
+            DockId::Events => self.events_panel(ui),
             _ => {
                 egui::ScrollArea::vertical().id_salt(("dock", id)).auto_shrink([false, false]).show(ui, |ui| match id {
                     DockId::Scenes => self.scenes_dock(ui),
@@ -3011,6 +3133,17 @@ impl App {
     }
     pub fn open_hotkeys_for_test(&mut self) {
         self.hk_open = true;
+    }
+    pub fn demo_events_for_test(&mut self) {
+        use crate::chat::{ChatEvent, EventKind, Platform as CP};
+        self.ev_demo.push(ChatEvent::new(CP::Kick, EventKind::Follow, "PepeGamer", "te sigue"));
+        let mut e = ChatEvent::new(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses");
+        e.message = "¡seis meses ya!".into();
+        self.ev_demo.push(e);
+        self.ev_demo.push(ChatEvent::new(CP::Kick, EventKind::Gift, "ElRico", "regaló 5 suscripciones"));
+        let mut e = ChatEvent::new(CP::Twitch, EventKind::Bits, "Leo", "envió 500 bits");
+        e.message = "toma pa'l café".into();
+        self.ev_demo.push(e);
     }
     pub fn close_hotkeys_for_test(&mut self) {
         self.hk_open = false;

@@ -265,6 +265,7 @@ impl SelfTest {
                 app.start_output(Kind::Record);
                 self.log("grabación iniciada (codificador compartido)");
                 app.open_hotkeys_for_test();
+                app.demo_events_for_test();
                 let ok = app.switch_scene_named("Charlando - Sin cámara");
                 self.log(format!("cambio a «Charlando - Sin cámara»: {ok}"));
                 self.step = 3;

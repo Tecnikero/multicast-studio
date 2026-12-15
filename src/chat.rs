@@ -42,13 +42,83 @@ pub struct ChatMsg {
     /// Color del nombre (el que eligió el usuario en la plataforma).
     pub color: Option<[u8; 3]>,
     pub text: String,
-    /// Suscripción, regalo, raid… (se muestra resaltado).
-    pub event: bool,
+}
+
+/// Tipo de evento (follow, suscripción…): cada uno con su icono y color en el panel Eventos.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum EventKind {
+    Follow,
+    Sub,
+    Gift,
+    Raid,
+    Bits,
+    Reward,
+    Other,
+}
+
+impl EventKind {
+    pub const ALL: [EventKind; 7] = [EventKind::Follow, EventKind::Sub, EventKind::Gift, EventKind::Raid, EventKind::Bits, EventKind::Reward, EventKind::Other];
+    pub fn label(self) -> &'static str {
+        match self {
+            EventKind::Follow => "Seguidores",
+            EventKind::Sub => "Suscripciones",
+            EventKind::Gift => "Regalos",
+            EventKind::Raid => "Raids / hosts",
+            EventKind::Bits => "Bits / Kicks",
+            EventKind::Reward => "Recompensas",
+            EventKind::Other => "Otros",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            EventKind::Follow => "❤",
+            EventKind::Sub => "★",
+            EventKind::Gift => "🎁",
+            EventKind::Raid => "🚀",
+            EventKind::Bits => "💎",
+            EventKind::Reward => "🏆",
+            EventKind::Other => "🔔",
+        }
+    }
+    pub fn color(self) -> [u8; 3] {
+        match self {
+            EventKind::Follow => [255, 99, 132],
+            EventKind::Sub => [255, 196, 0],
+            EventKind::Gift => [0, 200, 150],
+            EventKind::Raid => [255, 128, 40],
+            EventKind::Bits => [80, 170, 255],
+            EventKind::Reward => [180, 120, 255],
+            EventKind::Other => [150, 160, 180],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatEvent {
+    pub platform: Platform,
+    pub kind: EventKind,
+    pub user: String,
+    /// Qué pasó («se suscribió (3 meses)»).
+    pub detail: String,
+    /// Mensaje que acompaña al evento (si lo hay).
+    pub message: String,
+    /// Hora local HH:MM.
+    pub time: String,
+    /// Cuándo llegó (para resaltarlo unos segundos).
+    pub born: std::time::Instant,
+}
+
+impl ChatEvent {
+    pub fn new(platform: Platform, kind: EventKind, user: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self { platform, kind, user: user.into(), detail: detail.into(), message: String::new(), time: crate::output::clock_hm(), born: std::time::Instant::now() }
+    }
 }
 
 #[derive(Default)]
 pub struct ChatState {
     pub msgs: VecDeque<ChatMsg>,
+    /// Eventos, aparte del chat (más nuevo al final).
+    pub events: VecDeque<ChatEvent>,
     /// Estado de cada conexión, para mostrarlo en el panel.
     pub status: Vec<(Platform, String)>,
     /// Sube con cada mensaje (para redibujar solo si hay algo nuevo).
@@ -61,6 +131,13 @@ impl ChatState {
             self.msgs.pop_front();
         }
         self.msgs.push_back(m);
+        self.version += 1;
+    }
+    pub fn push_event(&mut self, e: ChatEvent) {
+        if self.events.len() >= 150 {
+            self.events.pop_front();
+        }
+        self.events.push_back(e);
         self.version += 1;
     }
     fn set_status(&mut self, p: Platform, s: impl Into<String>) {
@@ -255,50 +332,52 @@ fn run_kick(slug: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) ->
         let data: serde_json::Value = v["data"].as_str().and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
         // los nombres llevan o no el prefijo «App\\Events\\» según la versión de Kick
         let ev = ev.rsplit('\\').next().unwrap_or(ev);
-        let msg = match ev {
-            "ChatMessageEvent" => Some(ChatMsg {
+        if ev == "ChatMessageEvent" {
+            let m = ChatMsg {
                 platform: Platform::Kick,
                 user: data["sender"]["username"].as_str().unwrap_or("?").to_string(),
                 color: data["sender"]["identity"]["color"].as_str().and_then(hex_color),
                 text: kick_text(data["content"].as_str().unwrap_or("")),
-                event: false,
-            }),
-            "SubscriptionEvent" => Some(ChatMsg {
-                platform: Platform::Kick,
-                user: data["username"].as_str().unwrap_or("?").to_string(),
-                color: None,
-                text: format!("se suscribió ({} meses)", data["months"].as_u64().unwrap_or(1)),
-                event: true,
-            }),
-            "GiftedSubscriptionsEvent" => Some(ChatMsg {
-                platform: Platform::Kick,
-                user: data["gifter_username"].as_str().unwrap_or("?").to_string(),
-                color: None,
-                text: format!("regaló {} suscripciones", data["gifted_usernames"].as_array().map(|a| a.len()).unwrap_or(1)),
-                event: true,
-            }),
-            "StreamHostEvent" => Some(ChatMsg {
-                platform: Platform::Kick,
-                user: data["host_username"].as_str().unwrap_or("?").to_string(),
-                color: None,
-                text: format!("te hostea con {} espectadores", data["number_viewers"].as_u64().unwrap_or(0)),
-                event: true,
-            }),
-            "FollowersUpdated" if data["followed"].as_bool() == Some(true) => Some(ChatMsg {
-                platform: Platform::Kick,
-                user: data["username"].as_str().unwrap_or("Alguien").to_string(),
-                color: None,
-                text: "te sigue".into(),
-                event: true,
-            }),
-            _ => None,
-        };
-        if let Some(m) = msg {
+            };
             st.lock().push(m);
+            n();
+        } else if let Some(e) = kick_event(ev, &data) {
+            st.lock().push_event(e);
             n();
         }
     }
     Ok(())
+}
+
+/// Eventos de Kick (Pusher). Los campos cambian entre versiones: se leen con alternativas.
+fn kick_event(ev: &str, d: &serde_json::Value) -> Option<ChatEvent> {
+    let s = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let user = |keys: &[&serde_json::Value]| keys.iter().find_map(|v| s(v)).unwrap_or_else(|| "Alguien".into());
+    let k = Platform::Kick;
+    Some(match ev {
+        "SubscriptionEvent" => {
+            let m = d["months"].as_u64().unwrap_or(1);
+            ChatEvent::new(k, EventKind::Sub, user(&[&d["username"]]), if m > 1 { format!("se suscribió · {m} meses") } else { "se suscribió".into() })
+        }
+        "GiftedSubscriptionsEvent" => {
+            let n = d["gifted_usernames"].as_array().map(|a| a.len()).unwrap_or(1);
+            ChatEvent::new(k, EventKind::Gift, user(&[&d["gifter_username"]]), if n == 1 { "regaló 1 suscripción".into() } else { format!("regaló {n} suscripciones") })
+        }
+        "StreamHostEvent" => ChatEvent::new(k, EventKind::Raid, user(&[&d["host_username"]]), format!("te hostea con {} espectadores", d["number_viewers"].as_u64().unwrap_or(0))),
+        "FollowersUpdated" if d["followed"].as_bool() == Some(true) => ChatEvent::new(k, EventKind::Follow, user(&[&d["username"]]), "te sigue"),
+        "KicksGifted" | "KicksGiftedEvent" => {
+            let amount = d["gift"]["amount"].as_u64().or(d["amount"].as_u64()).unwrap_or(0);
+            let mut e = ChatEvent::new(k, EventKind::Bits, user(&[&d["sender"]["username"], &d["username"]]), format!("envió {amount} Kicks"));
+            e.message = s(&d["message"]).unwrap_or_default();
+            e
+        }
+        "RewardRedeemedEvent" => {
+            let mut e = ChatEvent::new(k, EventKind::Reward, user(&[&d["user_display_name"], &d["username"]]), format!("canjeó «{}»", s(&d["reward_title"]).unwrap_or_default()));
+            e.message = s(&d["user_input"]).unwrap_or_default();
+            e
+        }
+        _ => return None,
+    })
 }
 
 // ------------------------------------------------------------------------------- Twitch
@@ -322,25 +401,40 @@ fn irc_unescape(s: &str) -> String {
     s.replace("\\s", " ").replace("\\:", ";").replace("\\\\", "\\")
 }
 
-fn twitch_line(line: &str) -> Option<ChatMsg> {
+fn twitch_line(line: &str) -> (Option<ChatMsg>, Option<ChatEvent>) {
     let (tags, rest) = irc_tags(line);
     let mut parts = rest.splitn(3, ' ');
-    let prefix = parts.next()?;
-    let cmd = parts.next()?;
+    let (Some(prefix), Some(cmd)) = (parts.next(), parts.next()) else { return (None, None) };
     let tail = parts.next().unwrap_or("");
     let text = tail.split_once(" :").map(|x| x.1).unwrap_or("").to_string();
     let user = tags.get("display-name").filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| prefix.trim_start_matches(':').split('!').next().unwrap_or("?").to_string());
+    let tag = |k: &str| tags.get(k).map(|s| irc_unescape(s)).unwrap_or_default();
+    let t = Platform::Twitch;
     match cmd {
         "PRIVMSG" => {
             let text = text.strip_prefix("\u{1}ACTION ").map(|t| t.trim_end_matches('\u{1}').to_string()).unwrap_or(text);
-            Some(ChatMsg { platform: Platform::Twitch, user, color: tags.get("color").and_then(|c| hex_color(c)), text, event: false })
+            let ev = tags.get("bits").and_then(|b| b.parse::<u64>().ok()).map(|b| {
+                let mut e = ChatEvent::new(t, EventKind::Bits, user.clone(), format!("envió {b} bits"));
+                e.message = text.clone();
+                e
+            });
+            (Some(ChatMsg { platform: t, user, color: tags.get("color").and_then(|c| hex_color(c)), text }), ev)
         }
         "USERNOTICE" => {
-            let sys = tags.get("system-msg").map(|s| irc_unescape(s)).unwrap_or_default();
-            let t = if text.is_empty() { sys } else { format!("{sys} — {text}") };
-            Some(ChatMsg { platform: Platform::Twitch, user, color: None, text: t, event: true })
+            let months = tag("msg-param-cumulative-months");
+            let (kind, detail) = match tags.get("msg-id").copied().unwrap_or("") {
+                "sub" => (EventKind::Sub, "se suscribió".to_string()),
+                "resub" => (EventKind::Sub, format!("se suscribió · {months} meses")),
+                "subgift" | "anonsubgift" => (EventKind::Gift, format!("regaló una suscripción a {}", tag("msg-param-recipient-display-name"))),
+                "submysterygift" | "anonsubmysterygift" => (EventKind::Gift, format!("regaló {} suscripciones", tag("msg-param-mass-gift-count"))),
+                "raid" => (EventKind::Raid, format!("te raidea con {} espectadores", tag("msg-param-viewerCount"))),
+                _ => (EventKind::Other, tag("system-msg")),
+            };
+            let mut e = ChatEvent::new(t, kind, user, detail);
+            e.message = text;
+            (None, Some(e))
         }
-        _ => None,
+        _ => (None, None),
     }
 }
 
@@ -357,8 +451,19 @@ fn run_twitch(ch: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) ->
         for line in t.split("\r\n").filter(|l| !l.is_empty()) {
             if let Some(p) = line.strip_prefix("PING") {
                 let _ = ws.send(Message::Text(format!("PONG{p}").into()));
-            } else if let Some(m) = twitch_line(line) {
-                st.lock().push(m);
+            } else {
+                let (m, e) = twitch_line(line);
+                if m.is_none() && e.is_none() {
+                    continue;
+                }
+                let mut g = st.lock();
+                if let Some(m) = m {
+                    g.push(m);
+                }
+                if let Some(e) = e {
+                    g.push_event(e);
+                }
+                drop(g);
                 n();
             }
         }
@@ -373,10 +478,16 @@ mod tests {
     #[test]
     fn parses_messages() {
         assert_eq!(kick_text("hola [emote:37226:KEKW] jaja"), "hola :KEKW: jaja");
-        let m = twitch_line("@color=#FF0000;display-name=Pepe;emotes= :pepe!pepe@pepe.tmi.twitch.tv PRIVMSG #canal :buenas tardes").unwrap();
+        let m = twitch_line("@color=#FF0000;display-name=Pepe;emotes= :pepe!pepe@pepe.tmi.twitch.tv PRIVMSG #canal :buenas tardes").0.unwrap();
         assert_eq!((m.user.as_str(), m.text.as_str(), m.color), ("Pepe", "buenas tardes", Some([255, 0, 0])));
-        let s = twitch_line("@display-name=Ana;msg-id=sub;system-msg=Ana\\ssubscribed :tmi.twitch.tv USERNOTICE #canal").unwrap();
-        assert!(s.event && s.text == "Ana subscribed");
+        let (m, e) = twitch_line("@display-name=Ana;msg-id=resub;msg-param-cumulative-months=5;system-msg=Ana\\ssubscribed :tmi.twitch.tv USERNOTICE #canal :hola");
+        let e = e.unwrap();
+        assert!(m.is_none() && e.kind == EventKind::Sub && e.detail == "se suscribió · 5 meses" && e.message == "hola");
+        let (m, e) = twitch_line("@bits=100;display-name=Leo :leo!leo@leo.tmi.twitch.tv PRIVMSG #canal :cheer100 toma");
+        assert!(m.is_some() && e.unwrap().detail == "envió 100 bits");
+        let d: serde_json::Value = serde_json::json!({"gifter_username": "Rita", "gifted_usernames": ["a", "b", "c"]});
+        let e = kick_event("GiftedSubscriptionsEvent", &d).unwrap();
+        assert_eq!((e.kind, e.user.as_str(), e.detail.as_str()), (EventKind::Gift, "Rita", "regaló 3 suscripciones"));
     }
 
     /// Conecta de verdad a un canal público de Kick y espera mensajes.
