@@ -215,6 +215,10 @@ impl SelfTest {
             // tiempo extra en reposo tras importar (para medir consumo)
             t -= std::env::var("MCS_SELFTEST_IDLE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         }
+        if self.step >= 2 {
+            // tiempo extra emitiendo (para medir consumo al emitir)
+            t -= std::env::var("MCS_SELFTEST_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(200)); // sin forzar redibujos: medir como en uso real
         match self.step {
             0 if t > 2.0 => {

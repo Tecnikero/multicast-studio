@@ -147,6 +147,8 @@ fn no_window(cmd: &mut Command) {
 }
 
 /// Codificadores H.264 disponibles en el FFmpeg encontrado.
+static QSV_LOW_POWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Codificadores que funcionan de verdad: los de hardware se prueban codificando un frame (un
 /// driver antiguo puede tener NVENC en la lista y fallar al abrirlo). Se prueban en paralelo.
 pub fn available_encoders(custom: &str) -> (bool, Vec<Encoder>) {
@@ -165,11 +167,21 @@ pub fn available_encoders(custom: &str) -> (bool, Vec<Encoder>) {
                 if e == Encoder::X264 {
                     return Some(e);
                 }
-                let mut c = Command::new(&ff);
-                c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30", "-frames:v", "3", "-c:v", e.ffmpeg_name(), "-pix_fmt", "nv12", "-f", "null", "-"]);
-                c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                no_window(&mut c);
-                c.status().ok().filter(|st| st.success()).map(|_| e)
+                let probe = |extra: &[&str]| {
+                    let mut c = Command::new(&ff);
+                    c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30", "-frames:v", "3", "-c:v", e.ffmpeg_name()]);
+                    c.args(extra).args(["-pix_fmt", "nv12", "-f", "null", "-"]);
+                    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                    no_window(&mut c);
+                    c.status().map(|st| st.success()).unwrap_or(false)
+                };
+                // QuickSync en modo de bajo consumo usa el bloque fijo de codificación en vez de los
+                // núcleos gráficos (~4 veces menos carga de GPU); las Intel antiguas no lo tienen
+                if e == Encoder::Qsv && probe(&["-low_power", "1"]) {
+                    QSV_LOW_POWER.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Some(e);
+                }
+                probe(&[]).then_some(e)
             })
         })
         .collect();
@@ -185,7 +197,10 @@ fn video_args(s: &Settings) -> Vec<String> {
     let common = ["-b:v", &br, "-maxrate", &br, "-bufsize", &buf, "-g", &gop, "-keyint_min", &gop];
     let mut a: Vec<String> = match s.encoder {
         Encoder::Nvenc => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr", "-forced-idr", "1"],
-        Encoder::Qsv => vec!["-c:v", "h264_qsv", "-preset", "veryfast"],
+        Encoder::Qsv => {
+            let lp = if QSV_LOW_POWER.load(std::sync::atomic::Ordering::Relaxed) { "1" } else { "0" };
+            vec!["-c:v", "h264_qsv", "-preset", "veryfast", "-low_power", lp]
+        }
         Encoder::Amf => vec!["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr"],
         Encoder::X264 => vec!["-c:v", "libx264", "-preset", &s.x264_preset, "-tune", "zerolatency", "-sc_threshold", "0"],
     }
@@ -193,7 +208,6 @@ fn video_args(s: &Settings) -> Vec<String> {
     .map(String::from)
     .collect();
     a.extend(common.iter().map(|x| x.to_string()));
-    a.extend(["-pix_fmt", "nv12", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"].map(String::from));
     a
 }
 
@@ -202,7 +216,10 @@ fn input_args(s: &Settings, audio_port: u16) -> Vec<String> {
     let audio_url = format!("tcp://127.0.0.1:{audio_port}");
     [
         "-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:1",
+        // el color se marca en la ENTRADA (el compositor ya entrega BT.709 rango limitado): marcarlo
+        // en la salida hacía que FFmpeg convirtiera cada frame por CPU (~9 veces más CPU)
         "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &s.fps.to_string(),
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-thread_queue_size", "512", "-i", "pipe:0",
         // audio del mezclador: f32le estéreo 48 kHz por TCP local (stdin ya lo usa el vídeo)
         "-f", "f32le", "-ar", "48000", "-ac", "2", "-thread_queue_size", "1024", "-i", &audio_url,
