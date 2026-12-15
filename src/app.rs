@@ -113,6 +113,7 @@ pub struct App {
     hk_open: bool,
     /// Atajo que se está asignando (esperando la tecla).
     hk_capture: Option<HotkeyAction>,
+    hk_probe: crate::hotkeys::KeyProbe,
     /// Rectángulos de los paneles del último frame (para soltar).
     dock_rects: Vec<(DockId, DockArea, Rect)>,
 }
@@ -192,6 +193,7 @@ impl App {
             },
             hk_open: false,
             hk_capture: None,
+            hk_probe: Default::default(),
             dock_rects: Vec::new(),
         };
         app.sync_sources();
@@ -240,33 +242,25 @@ impl App {
         if !self.hk_open {
             return;
         }
-        // tecla pulsada mientras se asigna
+        // tecla pulsada mientras se asigna (leída de Windows: distingue el teclado numérico)
         if let Some(action) = self.hk_capture {
-            let got = ctx.input(|i| {
-                for e in &i.events {
-                    if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
-                        return Some((*key, *modifiers));
-                    }
-                }
-                None
-            });
-            if let Some((key, m)) = got {
-                match key {
-                    egui::Key::Escape => self.hk_capture = None,
-                    egui::Key::Backspace => {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            if let Some((vk, ctrl, alt, shift)) = self.hk_probe.poll() {
+                match vk {
+                    0x1B => self.hk_capture = None, // Esc
+                    0x08 => {
+                        // Retroceso
                         self.with_cfg(|c| c.hotkeys.retain(|h| h.action != action));
                         self.hk_capture = None;
                     }
                     _ => {
-                        if let Some(vk) = crate::hotkeys::vk_of(key) {
-                            let hk = Hotkey { action, ctrl: m.ctrl, alt: m.alt, shift: m.shift, key: vk };
-                            self.with_cfg(|c| {
-                                // una combinación solo puede hacer una cosa
-                                c.hotkeys.retain(|h| h.action != action && (h.ctrl, h.alt, h.shift, h.key) != (hk.ctrl, hk.alt, hk.shift, hk.key));
-                                c.hotkeys.push(hk);
-                            });
-                            self.hk_capture = None;
-                        }
+                        let hk = Hotkey { action, ctrl, alt, shift, key: vk };
+                        self.with_cfg(|c| {
+                            // una combinación solo puede hacer una cosa
+                            c.hotkeys.retain(|h| h.action != action && (h.ctrl, h.alt, h.shift, h.key) != (hk.ctrl, hk.alt, hk.shift, hk.key));
+                            c.hotkeys.push(hk);
+                        });
+                        self.hk_capture = None;
                     }
                 }
                 if self.hk_capture.is_none() {
@@ -307,6 +301,7 @@ impl App {
                         let b = if busy { b.on_hover_text("Otro programa ya usa esta combinación: elige otra") } else { b };
                         if b.clicked() {
                             self.hk_capture = Some(*action);
+                            self.hk_probe.reset();
                         }
                         if idx.is_some() && ui.small_button("✕").on_hover_text("Quitar").clicked() {
                             clear = Some(*action);

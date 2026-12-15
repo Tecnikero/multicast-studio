@@ -90,39 +90,55 @@ impl Hotkeys {
     }
 }
 
-/// Código de tecla virtual de Windows para una tecla de egui (None = no se puede usar).
-pub fn vk_of(k: eframe::egui::Key) -> Option<u32> {
-    use eframe::egui::Key::*;
-    let letters = [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z];
-    if let Some(i) = letters.iter().position(|x| *x == k) {
-        return Some(0x41 + i as u32);
+/// Lee el teclado directamente de Windows mientras se asigna un atajo: egui no distingue el
+/// teclado numérico de los números de arriba (y Windows sí), ni ve F13-F24 o teclas multimedia.
+#[derive(Default)]
+pub struct KeyProbe {
+    prev: Vec<bool>,
+}
+
+impl KeyProbe {
+    fn down(vk: u32) -> bool {
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
     }
-    let nums = [Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
-    if let Some(i) = nums.iter().position(|x| *x == k) {
-        return Some(0x30 + i as u32);
+    fn usable(vk: u32) -> bool {
+        // fuera: ratón, Mayús/Ctrl/Alt (y sus versiones izquierda/derecha) y Windows
+        !matches!(vk, 0x01..=0x07 | 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
     }
-    let fs = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24];
-    if let Some(i) = fs.iter().position(|x| *x == k) {
-        return Some(0x70 + i as u32);
+    /// Toma el estado actual (para no capturar una tecla que ya estaba pulsada).
+    pub fn reset(&mut self) {
+        self.prev = (0..256).map(Self::down).collect();
     }
-    Some(match k {
-        Space => 0x20,
-        PageUp => 0x21,
-        PageDown => 0x22,
-        End => 0x23,
-        Home => 0x24,
-        ArrowLeft => 0x25,
-        ArrowUp => 0x26,
-        ArrowRight => 0x27,
-        ArrowDown => 0x28,
-        Insert => 0x2D,
-        Delete => 0x2E,
-        Plus | Equals => 0xBB,
-        Comma => 0xBC,
-        Minus => 0xBD,
-        Period => 0xBE,
-        _ => return None,
-    })
+    /// Tecla recién pulsada con sus modificadores: (vk, ctrl, alt, mayús).
+    pub fn poll(&mut self) -> Option<(u32, bool, bool, bool)> {
+        if self.prev.len() != 256 {
+            self.reset();
+            return None;
+        }
+        let mut hit = None;
+        for vk in 0..256u32 {
+            let d = Self::down(vk);
+            if d && !self.prev[vk as usize] && Self::usable(vk) && hit.is_none() {
+                hit = Some(vk);
+            }
+            self.prev[vk as usize] = d;
+        }
+        hit.map(|vk| (vk, Self::down(0x11), Self::down(0x12), Self::down(0x10)))
+    }
+}
+
+/// Nombre de la tecla según la distribución de teclado de Windows (p. ej. «Ñ», «º»).
+fn windows_key_name(vk: u32) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    unsafe {
+        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        if sc == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetKeyNameTextW((sc << 16) as i32, &mut buf);
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
 }
 
 /// Texto de una combinación, p. ej. «Ctrl+Mayús+F1».
@@ -143,6 +159,25 @@ pub fn label(k: &Hotkey) -> String {
     let v = k.key;
     let name = match v {
         0x30..=0x39 | 0x41..=0x5A => char::from_u32(v).map(String::from).unwrap_or_default(),
+        0x60..=0x69 => format!("Num {}", v - 0x60),
+        0x6A => "Num *".into(),
+        0x6B => "Num +".into(),
+        0x6D => "Num -".into(),
+        0x6E => "Num .".into(),
+        0x6F => "Num /".into(),
+        0x0D => "Intro".into(),
+        0x09 => "Tab".into(),
+        0x13 => "Pausa".into(),
+        0x14 => "Bloq Mayús".into(),
+        0x90 => "Bloq Num".into(),
+        0x91 => "Bloq Despl".into(),
+        0x2C => "Impr Pant".into(),
+        0xAD => "Silenciar (multimedia)".into(),
+        0xAE => "Bajar volumen".into(),
+        0xAF => "Subir volumen".into(),
+        0xB0 => "Siguiente pista".into(),
+        0xB1 => "Pista anterior".into(),
+        0xB3 => "Reproducir/Pausa".into(),
         0x70..=0x87 => format!("F{}", v - 0x6F),
         0x20 => "Espacio".into(),
         0x21 => "RePág".into(),
@@ -159,7 +194,7 @@ pub fn label(k: &Hotkey) -> String {
         0xBC => ",".into(),
         0xBD => "-".into(),
         0xBE => ".".into(),
-        _ => format!("tecla {v}"),
+        _ => windows_key_name(v).unwrap_or_else(|| format!("tecla {v:#04x}")),
     };
     s + &name
 }
@@ -195,12 +230,35 @@ mod tests {
             }
         }
         assert_eq!(got, vec![HotkeyAction::Record]);
+
+        // teclado numérico: la captura lo distingue de los números de arriba y el atajo funciona
+        let mut probe = KeyProbe::default();
+        probe.reset();
+        unsafe { SendInput(&[key(0x11, false), key(0x12, false), key(0x61, false)], std::mem::size_of::<INPUT>() as i32) };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let hit = probe.poll();
+        unsafe { SendInput(&[key(0x61, true), key(0x12, true), key(0x11, true)], std::mem::size_of::<INPUT>() as i32) };
+        assert_eq!(hit, Some((0x61, true, true, false)), "captura del teclado numérico");
+        h.set(&[Hotkey { action: HotkeyAction::Stream, ctrl: true, alt: true, shift: false, key: 0x61 }]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(h.failed.lock().is_empty(), "no se pudo registrar Ctrl+Alt+Num 1");
+        let seq = [key(0x11, false), key(0x12, false), key(0x61, false), key(0x61, true), key(0x12, true), key(0x11, true)];
+        unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            got.extend(h.poll());
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got, vec![HotkeyAction::Stream], "atajo con el teclado numérico");
     }
 
     #[test]
     fn labels() {
         let k = Hotkey { action: HotkeyAction::Stream, ctrl: true, alt: false, shift: true, key: 0x70 };
         assert_eq!(label(&k), "Ctrl+Mayús+F1");
-        assert_eq!(vk_of(eframe::egui::Key::M), Some(0x4D));
+        assert_eq!(label(&Hotkey { key: 0x61, ctrl: false, shift: false, ..k }), "Num 1");
     }
 }
