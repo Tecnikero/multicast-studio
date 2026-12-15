@@ -32,10 +32,13 @@ impl Kind {
 }
 
 /// Reparte cada frame del compositor a las salidas activas.
+/// Frame con el momento real en que se produjo (para sincronizar vídeo y audio).
+type Stamped = (Instant, Frame);
+
 #[derive(Default)]
 pub struct OutputHub {
-    sinks: Mutex<Vec<(Kind, Sender<Frame>)>>,
-    audio_sinks: Mutex<Vec<(Kind, Sender<Frame>)>>,
+    sinks: Mutex<Vec<(Kind, Sender<Stamped>)>>,
+    audio_sinks: Mutex<Vec<(Kind, Sender<Stamped>)>>,
     pub dropped: AtomicU64,
     pub audio_dropped: AtomicU64,
 }
@@ -45,8 +48,9 @@ impl OutputHub {
         !self.sinks.lock().is_empty()
     }
     pub fn push(&self, f: Frame) {
+        let now = Instant::now();
         for (_, tx) in self.sinks.lock().iter() {
-            if let Err(TrySendError::Full(_)) = tx.try_send(f.clone()) {
+            if let Err(TrySendError::Full(_)) = tx.try_send((now, f.clone())) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -56,14 +60,15 @@ impl OutputHub {
     }
     /// Bloque de audio f32le estéreo 48 kHz del mezclador.
     pub fn push_audio(&self, f: Frame) {
+        let now = Instant::now();
         for (_, tx) in self.audio_sinks.lock().iter() {
-            if let Err(TrySendError::Full(_)) = tx.try_send(f.clone()) {
+            if let Err(TrySendError::Full(_)) = tx.try_send((now, f.clone())) {
                 self.audio_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     /// Conecta el codificador (vídeo y audio a la vez para que empiecen sincronizados).
-    fn set(&self, tx: Sender<Frame>, atx: Sender<Frame>) {
+    fn set(&self, tx: Sender<Stamped>, atx: Sender<Stamped>) {
         let mut v = self.sinks.lock();
         let mut a = self.audio_sinks.lock();
         *v = vec![(Kind::Stream, tx)];
@@ -311,25 +316,57 @@ impl OutputManager {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let stats = Arc::new(Mutex::new(Stats::default()));
         let finished = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let subs: Subs = Arc::new(Mutex::new(Vec::new()));
         let child = Arc::new(Mutex::new(child));
 
-        // vídeo: frames del compositor -> stdin (~1 s de margen para el arranque del codificador)
-        let (tx, rx): (Sender<Frame>, Receiver<Frame>) = bounded(s.fps.clamp(8, 60) as usize);
-        std::thread::spawn(move || {
-            let mut stdin = stdin;
-            while let Ok(f) = rx.recv() {
-                if stdin.write_all(&f).is_err() {
-                    break;
+        // Sincronía: el codificador numera los fotogramas y las muestras de audio, así que ambos
+        // deben seguir el MISMO reloj real. Cada frame llega con su hora: si el compositor se
+        // atrasa (cambio de escena pesado) se repite el último fotograma; si sobran, se omiten.
+        // El audio igual: huecos -> silencio, adelantos -> se descarta. Así nunca se desfasan.
+        let t0: Arc<std::sync::OnceLock<Instant>> = Arc::new(std::sync::OnceLock::new());
+        let sync = Arc::new(SyncStats::default());
+        let (tx, rx): (Sender<Stamped>, Receiver<Stamped>) = bounded(s.fps.clamp(8, 60) as usize);
+        {
+            let (t0, sync) = (t0.clone(), sync.clone());
+            let period = 1.0 / s.fps.max(1) as f64;
+            std::thread::spawn(move || {
+                let mut stdin = stdin;
+                let Ok((first_t, first)) = rx.recv() else { return };
+                let _ = t0.set(first_t);
+                if stdin.write_all(&first).is_err() {
+                    return;
                 }
-            }
-        });
+                let mut last = first;
+                let mut next = 1u64; // índice del próximo fotograma a escribir
+                while let Ok((t, f)) = rx.recv() {
+                    let idx = (t.saturating_duration_since(first_t).as_secs_f64() / period).round() as u64;
+                    if idx < next {
+                        sync.video_skip.fetch_add(1, Ordering::Relaxed);
+                        continue; // llegó otro para el mismo hueco
+                    }
+                    // hueco (el compositor se atrasó): repetir el último fotograma
+                    let gap = (idx - next).min(600);
+                    for _ in 0..gap {
+                        if stdin.write_all(&last).is_err() {
+                            return;
+                        }
+                    }
+                    sync.video_dup.fetch_add(gap, Ordering::Relaxed);
+                    if stdin.write_all(&f).is_err() {
+                        return;
+                    }
+                    last = f;
+                    next = idx + 1;
+                }
+            });
+        }
         // audio del mezclador por TCP local
-        let (atx, arx): (Sender<Frame>, Receiver<Frame>) = bounded(100);
+        let (atx, arx): (Sender<Stamped>, Receiver<Stamped>) = bounded(300);
         {
             let log = self.log.clone();
+            let (t0, sync) = (t0.clone(), sync.clone());
             std::thread::spawn(move || {
                 let Some(mut sock) = accept_timeout(&audio_l) else {
                     push_line(&log, ENC_LABEL, Level::Error, "FFmpeg no abrió la entrada de audio");
@@ -337,12 +374,64 @@ impl OutputManager {
                     return;
                 };
                 let _ = sock.set_nodelay(true);
-                while let Ok(f) = arx.recv() {
+                const RATE: f64 = 48000.0;
+                const TOL: i64 = 4800; // 100 ms
+                let silence = vec![0u8; 4800 * 8];
+                let mut written: i64 = 0; // muestras (por canal) ya enviadas
+                while let Ok((t, f)) = arx.recv() {
+                    let Some(&start) = t0.get() else { continue }; // antes del primer fotograma
+                    let n = (f.len() / 8) as i64;
+                    // el bloque termina en `t`: su primera muestra va en esta posición
+                    let pos = (t.saturating_duration_since(start).as_secs_f64() * RATE) as i64 - n;
+                    if pos + n <= 0 {
+                        continue;
+                    }
+                    if written < pos - TOL {
+                        let mut fill = (pos - written).min(48000 * 5);
+                        sync.audio_fill.fetch_add(fill as u64, Ordering::Relaxed);
+                        written += fill;
+                        while fill > 0 {
+                            let k = fill.min(4800) as usize;
+                            if sock.write_all(&silence[..k * 8]).is_err() {
+                                return;
+                            }
+                            fill -= k as i64;
+                        }
+                    } else if written > pos + TOL {
+                        sync.audio_drop.fetch_add(n as u64, Ordering::Relaxed);
+                        continue;
+                    }
                     if sock.write_all(&f).is_err() {
                         break;
                     }
+                    written += n;
                 }
                 let _ = sock.shutdown(std::net::Shutdown::Write);
+            });
+        }
+        // informe de correcciones de sincronía (cada minuto, solo si hubo)
+        {
+            let (log, sync, fps) = (self.log.clone(), sync.clone(), s.fps.max(1));
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                let mut prev = [0u64; 4];
+                while !finished.load(Ordering::Acquire) {
+                    for _ in 0..60 {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        if finished.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    let now = sync.snapshot();
+                    let d: Vec<u64> = now.iter().zip(prev).map(|(a, b)| a - b).collect();
+                    if d.iter().any(|&x| x > 0) {
+                        push_line(&log, ENC_LABEL, Level::Info, &format!(
+                            "sincronía A/V mantenida: {} fotogramas repetidos y {} omitidos ({} ms); audio +{} ms de silencio, −{} ms descartados",
+                            d[0], d[1], (d[0] as i64 - d[1] as i64) * 1000 / fps as i64, d[2] / 48, d[3] / 48
+                        ));
+                    }
+                    prev = now;
+                }
             });
         }
         // salida codificada: se reparte a las salidas activas
@@ -654,6 +743,20 @@ impl OutputManager {
 }
 
 const ENC_LABEL: &str = "CODIFICADOR";
+
+#[derive(Default)]
+struct SyncStats {
+    video_dup: AtomicU64,
+    video_skip: AtomicU64,
+    audio_fill: AtomicU64,
+    audio_drop: AtomicU64,
+}
+
+impl SyncStats {
+    fn snapshot(&self) -> [u64; 4] {
+        [self.video_dup.load(Ordering::Relaxed), self.video_skip.load(Ordering::Relaxed), self.audio_fill.load(Ordering::Relaxed), self.audio_drop.load(Ordering::Relaxed)]
+    }
+}
 
 struct StreamInfo {
     width: u32,
@@ -1174,6 +1277,113 @@ mod tests {
         let o = Command::new(&probe).args(["-v", "error", "-show_entries", "stream=codec_name,width,height:format=duration", "-of", "compact"]).arg(f).output().unwrap();
         let d = Command::new(bin).args(["-v", "error", "-i"]).arg(f).args(["-f", "null", "-"]).output().unwrap();
         (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&d.stderr).into_owned())
+    }
+
+    /// Sincronía A/V con el compositor atascándose (como un cambio de escena pesado): cada 2 s un
+    /// destello en el vídeo y un pitido a la vez; en el archivo deben coincidir.
+    /// `cargo test av_sync -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn av_sync_with_stalls() {
+        let dir = std::env::temp_dir().join("mcs_avsync");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Settings { width: 320, height: 180, fps: 30, video_bitrate: 800, keyframe_sec: 1, x264_preset: "ultrafast".into(), record_path: dir.clone(), record_mkv: true, ..Default::default() };
+        let bin = ffmpeg_path("");
+        let hub = Arc::new(OutputHub::default());
+        let mut om = OutputManager::new(hub.clone());
+        om.start(Kind::Record, &s, &[]).expect("start");
+        let t0 = Instant::now();
+        let secs = 20.0;
+        let flash = |t: f64| t % 2.0 < 0.1 && t > 1.0;
+        // audio: bloques de 10 ms al reloj real (como el mezclador)
+        let ah = hub.clone();
+        let audio = std::thread::spawn(move || {
+            let mut k = 0u64;
+            loop {
+                let t = k as f64 * 0.01;
+                if t > secs {
+                    break;
+                }
+                let due = t0 + std::time::Duration::from_secs_f64(t + 0.01);
+                if let Some(d) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(d);
+                }
+                let mut a = Vec::with_capacity(480 * 8);
+                for i in 0..480 {
+                    let ts = t + i as f64 / 48000.0;
+                    let v = if flash(ts) { ((ts * 1000.0 * std::f64::consts::TAU).sin() * 0.5) as f32 } else { 0.0 };
+                    a.extend_from_slice(&v.to_le_bytes());
+                    a.extend_from_slice(&v.to_le_bytes());
+                }
+                ah.push_audio(Arc::new(a));
+                k += 1;
+            }
+        });
+        // vídeo: 30 fps, pero se congela 400 ms en 5 s, 11 s y 15 s (y luego sigue sin recuperar)
+        let (w, h) = (s.width as usize, s.height as usize);
+        let mut next = t0;
+        let period = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        while t0.elapsed().as_secs_f64() < secs {
+            let t = t0.elapsed().as_secs_f64();
+            for st in [5.0, 11.0, 15.0] {
+                if t >= st && t < st + 0.034 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    next = Instant::now(); // el compositor se re-sincroniza (pierde esos fotogramas)
+                }
+            }
+            let t = t0.elapsed().as_secs_f64();
+            let y = if flash(t) { 235u8 } else { 16 };
+            let mut f = vec![128u8; w * h * 3 / 2];
+            f[..w * h].fill(y);
+            hub.push(Arc::new(f));
+            next += period;
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+        }
+        audio.join().unwrap();
+        om.stop(Kind::Record);
+        for _ in 0..100 {
+            om.poll_ended();
+            if om.sessions.is_empty() && om.enc.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let file = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "mkv")).expect("grabación");
+        // vídeo: brillo medio por fotograma (con su tiempo); audio: mono 8 kHz
+        let v = Command::new(&bin).args(["-v", "error", "-i"]).arg(&file).args(["-vf", "scale=8:8,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]).output().unwrap().stdout;
+        let a = Command::new(&bin).args(["-v", "error", "-i"]).arg(&file).args(["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"]).output().unwrap().stdout;
+        let vf: Vec<f64> = v.chunks(64).map(|c| c.iter().map(|&x| x as f64).sum::<f64>() / 64.0).collect();
+        let af: Vec<f32> = a.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()).abs()).collect();
+        let mut vt = Vec::new();
+        for i in 1..vf.len() {
+            if vf[i] > 120.0 && vf[i - 1] <= 120.0 {
+                vt.push(i as f64 / 30.0);
+            }
+        }
+        let mut at = Vec::new();
+        let mut quiet = 0;
+        for (i, &x) in af.iter().enumerate() {
+            if x > 0.1 {
+                if quiet > 800 {
+                    at.push(i as f64 / 8000.0);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        for l in om.log.lock().iter().filter(|l| l.text.contains("sincron")) {
+            println!("{}", l.text);
+        }
+        println!("destellos {vt:.2?}\npitidos   {at:.2?}");
+        assert!(vt.len() >= 8 && vt.len() == at.len(), "marcas: {} vídeo, {} audio", vt.len(), at.len());
+        let worst = vt.iter().zip(&at).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+        println!("desfase máximo: {:.0} ms", worst * 1000.0);
+        assert!(worst < 0.07, "audio desfasado {:.0} ms", worst * 1000.0);
     }
 
     /// Emisión con el cliente RTMP propio a un servidor local (FFmpeg -listen), con un corte a
