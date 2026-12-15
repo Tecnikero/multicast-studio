@@ -1,6 +1,7 @@
 //! Salidas: un único FFmpeg codifica (NV12 crudo por stdin + audio por TCP) y entrega MPEG-TS;
-//! la emisión y la grabación son procesos que solo copian esos paquetes (sin volver a codificar).
-//! La emisión usa el muxer `tee`: la misma señal a todos los destinos (si uno falla, los demás siguen).
+//! la grabación es un FFmpeg que solo copia esos paquetes (sin volver a codificar).
+//! La emisión a rtmp:// y rtmps:// usa nuestro propio cliente RTMP (rtmp.rs): una conexión por
+//! destino con reconexión automática, como OBS. Otros destinos (archivos, srt://…) usan FFmpeg.
 
 use crate::config::{Destination, Encoder, Settings};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
@@ -10,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub type Frame = Arc<Vec<u8>>;
@@ -107,7 +108,32 @@ pub struct Session {
     pub stopping: bool,
     finished: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
-    child: Arc<Mutex<Child>>,
+    /// FFmpeg de esta salida (grabación, o emisión a destinos que no son RTMP)
+    child: Option<Arc<Mutex<Child>>>,
+}
+
+/// Cuenta los hilos vivos de una sesión; cuando el último termina, la sesión ha terminado.
+struct Alive {
+    n: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Alive {
+    fn new(finished: Arc<AtomicBool>) -> Self {
+        Self { n: Arc::new(AtomicUsize::new(1)), finished }
+    }
+    fn another(&self) -> Self {
+        self.n.fetch_add(1, Ordering::AcqRel);
+        Self { n: self.n.clone(), finished: self.finished.clone() }
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        if self.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.finished.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub struct Ended {
@@ -356,13 +382,15 @@ impl OutputManager {
         if self.is_active(kind) {
             return Ok(());
         }
-        // la salida copia lo ya codificado: casi no gasta CPU
+        // FFmpeg de salida: copia lo ya codificado (casi no gasta CPU)
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:1", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy"]
             .map(String::from)
             .to_vec();
         let mut secrets = Vec::new();
         let mut file = None;
         let mut slave_map: Vec<(u64, String)> = Vec::new();
+        let mut rtmp_dests: Vec<(u64, String, crate::rtmp::Target)> = Vec::new();
+        let mut need_ffmpeg = true;
         match kind {
             Kind::Stream => {
                 let active: Vec<&Destination> = dests.iter().filter(|d| d.enabled).collect();
@@ -371,12 +399,20 @@ impl OutputManager {
                 anyhow::ensure!(missing.is_empty(), "Falta servidor o clave en: {}", missing.join(", "));
                 let mut slaves = Vec::new();
                 for d in active {
+                    secrets.push(d.key.trim().to_string());
+                    let server = d.server_url();
+                    let lower = server.to_ascii_lowercase();
+                    if lower.starts_with("rtmp://") || lower.starts_with("rtmps://") {
+                        let t = crate::rtmp::parse_target(&server, &d.key).map_err(|e| anyhow::anyhow!("Destino \"{}\": {e}", d.name))?;
+                        rtmp_dests.push((d.id, d.name.clone(), t));
+                        continue;
+                    }
                     let url = d.url();
                     anyhow::ensure!(!url.contains(['|', '[', ']']), "La URL de \"{}\" contiene caracteres no válidos (| [ ]).", d.name);
-                    secrets.push(d.key.trim().to_string());
-                    slave_map.push((d.id, d.server.trim().trim_end_matches('/').to_string()));
+                    slave_map.push((d.id, server));
                     slaves.push(format!("[f=flv:onfail=ignore:flvflags=no_duration_filesize:bsfs/a=aac_adtstoasc]{url}"));
                 }
+                need_ffmpeg = !slaves.is_empty();
                 // dentro de `tee` FFmpeg no traduce el código de códec de MPEG-TS al de FLV: se fija
                 // a mano (H.264 = 7, AAC = 10) o FLV rechaza la cabecera
                 args.extend(["-tag:v", "7", "-tag:a", "10", "-f", "tee"].map(String::from));
@@ -398,81 +434,150 @@ impl OutputManager {
         }
         self.ensure_encoder(s)?;
 
-        let bin = ffmpeg_path(&s.ffmpeg_path);
-        let mut cmd = Command::new(&bin);
-        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        no_window(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("No se pudo iniciar FFmpeg ({bin}): {e}. Instálalo o indica su ruta en Ajustes."))?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let dest_errors = Arc::new(Mutex::new(HashSet::new()));
         let finished = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
-        let child = Arc::new(Mutex::new(child));
+        let alive = Alive::new(finished.clone());
+        let enc_stats = self.enc.as_ref().map(|e| e.stats.clone());
 
-        // paquetes del codificador -> stdin de esta salida (~8 s de margen)
-        let (tx, rx): (Sender<Frame>, Receiver<Frame>) = bounded(4000);
-        std::thread::spawn(move || {
-            let mut stdin = stdin;
-            while let Ok(f) = rx.recv() {
-                if stdin.write_all(&f).is_err() {
-                    break;
-                }
+        let mut stdin = None;
+        let mut child_arc = None;
+        if need_ffmpeg {
+            let bin = ffmpeg_path(&s.ffmpeg_path);
+            let mut cmd = Command::new(&bin);
+            cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            no_window(&mut cmd);
+            let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("No se pudo iniciar FFmpeg ({bin}): {e}. Instálalo o indica su ruta en Ajustes."))?;
+            stdin = child.stdin.take();
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let child = Arc::new(Mutex::new(child));
+            child_arc = Some(child.clone());
+            {
+                // FPS, velocidad y frames perdidos son del codificador; tasa y tiempo, de esta salida
+                let stats = stats.clone();
+                let enc = enc_stats.clone();
+                let native = !rtmp_dests.is_empty();
+                std::thread::spawn(move || {
+                    let own = Arc::new(Mutex::new(Stats::default()));
+                    let own2 = own.clone();
+                    let stats2 = stats.clone();
+                    let merge = move || {
+                        if native {
+                            return; // las estadísticas las lleva la emisión propia
+                        }
+                        let mut st = own2.lock().clone();
+                        if let Some(e) = &enc {
+                            let e = e.lock();
+                            (st.fps, st.speed, st.drop, st.dup) = (e.fps, e.speed.clone(), e.drop, e.dup);
+                        }
+                        *stats2.lock() = st;
+                    };
+                    read_progress_then(stdout, &own, merge);
+                });
             }
-            drop(stdin); // cierra la tubería -> FFmpeg termina limpio
-        });
-        {
-            // FPS, velocidad y frames perdidos son del codificador; tasa y tiempo, de esta salida
-            let stats = stats.clone();
-            let enc = self.enc.as_ref().map(|e| e.stats.clone());
-            std::thread::spawn(move || {
-                let own = Arc::new(Mutex::new(Stats::default()));
-                let own2 = own.clone();
-                let stats2 = stats.clone();
-                let merge = move || {
-                    let mut st = own2.lock().clone();
-                    if let Some(e) = &enc {
-                        let e = e.lock();
-                        (st.fps, st.speed, st.drop, st.dup) = (e.fps, e.speed.clone(), e.drop, e.dup);
-                    }
-                    *stats2.lock() = st;
-                };
-                read_progress_then(stdout, &own, merge);
-            });
-        }
-        {
-            let log = self.log.clone();
-            let errs = dest_errors.clone();
-            let finished = finished.clone();
-            let exit_code = exit_code.clone();
-            let child = child.clone();
-            std::thread::spawn(move || {
-                for raw in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let line = mask(raw.trim(), &secrets);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let level = level_of(&line);
-                    if level == Level::Error && line.contains("Slave '") {
-                        for (id, server) in &slave_map {
-                            if line.contains(&mask(server, &secrets)) {
-                                errs.lock().insert(*id);
+            {
+                let log = self.log.clone();
+                let errs = dest_errors.clone();
+                let exit_code = exit_code.clone();
+                let secrets = secrets.clone();
+                let guard = alive.another();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    for raw in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let line = mask(raw.trim(), &secrets);
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let level = level_of(&line);
+                        if level == Level::Error && line.contains("Slave '") {
+                            for (id, server) in &slave_map {
+                                if line.contains(&mask(server, &secrets)) {
+                                    errs.lock().insert(*id);
+                                }
                             }
                         }
+                        push_line(&log, kind.label(), level, &line);
                     }
-                    push_line(&log, kind.label(), level, &line);
+                    *exit_code.lock() = wait_exit(&child);
+                });
+            }
+        }
+
+        // destinos RTMP propios: un hilo y una cola por destino
+        let mut feeds = Vec::new();
+        for (id, name, target) in rtmp_dests {
+            let (dtx, drx) = bounded::<Arc<crate::rtmp::Media>>(600);
+            let online = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            feeds.push(DestFeed { name: name.clone(), tx: dtx, online: online.clone(), done: done.clone(), dropping: false, dropped: 0, last_warn: None });
+            let info = StreamInfo { width: s.width & !1, height: s.height & !1, fps: s.fps, vkbps: s.video_bitrate, akbps: s.audio_bitrate };
+            let (log, errs, secrets, guard) = (self.log.clone(), dest_errors.clone(), secrets.clone(), alive.another());
+            std::thread::Builder::new()
+                .name(format!("rtmp {name}"))
+                .spawn(move || {
+                    let _guard = guard;
+                    run_destination(id, &name, &target, &drx, &info, &log, &errs, &secrets, &online);
+                    done.store(true, Ordering::Release);
+                })
+                .expect("hilo rtmp");
+        }
+
+        // paquetes del codificador -> FFmpeg de salida y/o destinos propios (~8 s de margen)
+        let (tx, rx): (Sender<Frame>, Receiver<Frame>) = bounded(4000);
+        {
+            let log = self.log.clone();
+            let stats = stats.clone();
+            let enc = enc_stats.clone();
+            let guard = alive;
+            let native = !feeds.is_empty();
+            std::thread::spawn(move || {
+                let _guard = guard;
+                let mut stdin = stdin;
+                let mut feeds = feeds;
+                let mut demux = crate::rtmp::TsDemux::default();
+                let started = Instant::now();
+                let (mut bytes, mut tick) = (0u64, Instant::now());
+                while let Ok(f) = rx.recv() {
+                    if let Some(si) = stdin.as_mut()
+                        && si.write_all(&f).is_err()
+                    {
+                        stdin = None;
+                    }
+                    if !feeds.is_empty() {
+                        demux.push(&f, &mut |m| {
+                            bytes += m.len() as u64;
+                            let m = Arc::new(m);
+                            for d in feeds.iter_mut() {
+                                d.offer(&m, &log);
+                            }
+                        });
+                        feeds.retain(|d| !d.gone());
+                    }
+                    if feeds.is_empty() && stdin.is_none() {
+                        break; // no queda ningún destino
+                    }
+                    if native && tick.elapsed().as_secs_f32() >= 1.0 {
+                        let mut st = Stats { bitrate: Some(bytes as f32 * 8.0 / 1000.0 / tick.elapsed().as_secs_f32()), ..Default::default() };
+                        let t = started.elapsed().as_secs();
+                        st.out_time = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
+                        if let Some(e) = &enc {
+                            let e = e.lock();
+                            (st.frame, st.fps, st.speed, st.drop, st.dup) = (e.frame, e.fps, e.speed.clone(), e.drop, e.dup);
+                        }
+                        *stats.lock() = st;
+                        (bytes, tick) = (0, Instant::now());
+                    }
                 }
-                *exit_code.lock() = wait_exit(&child);
-                finished.store(true, Ordering::Release);
+                drop(stdin); // cierra la tubería -> FFmpeg termina limpio
             });
         }
         if let Some(e) = &self.enc {
             e.subs.lock().push(Sub { kind, tx, started: false });
         }
         self.push_log(kind, Level::Info, format!("Iniciado ({}x{} @ {} fps, {}; codificador compartido)", s.width, s.height, s.fps, s.encoder.label()));
-        self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code, child });
+        self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code, child: child_arc });
         Ok(())
     }
 
@@ -498,7 +603,7 @@ impl OutputManager {
         }
         if let Some(s) = self.sessions.iter_mut().find(|s| s.kind == kind) {
             s.stopping = true;
-            let child = s.child.clone();
+            let Some(child) = s.child.clone() else { return self.release_encoder_if_idle() };
             let finished = s.finished.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(10));
@@ -524,7 +629,12 @@ impl OutputManager {
                 if s.kind == Kind::Record && s.file.is_some() {
                     self.last_recording = s.file.clone();
                 }
-                self.push_log(s.kind, if s.stopping { Level::Info } else { Level::Error }, format!("FFmpeg terminó (código {code:?})"));
+                let lvl = if s.stopping { Level::Info } else { Level::Error };
+                if s.child.is_some() {
+                    self.push_log(s.kind, lvl, format!("FFmpeg terminó (código {code:?})"));
+                } else {
+                    self.push_log(s.kind, lvl, if s.stopping { "Emisión detenida" } else { "La emisión terminó: no queda ningún destino conectado" });
+                }
                 ended.push(Ended { kind: s.kind, code, expected: s.stopping, file: s.file });
             } else {
                 i += 1;
@@ -545,6 +655,186 @@ impl OutputManager {
 
 const ENC_LABEL: &str = "CODIFICADOR";
 
+struct StreamInfo {
+    width: u32,
+    height: u32,
+    fps: u32,
+    vkbps: u32,
+    akbps: u32,
+}
+
+/// Cola hacia un destino RTMP. Si se llena (red lenta) se descarta hasta el próximo fotograma
+/// clave, como hace OBS, para que el resto de destinos y la grabación no se vean afectados.
+struct DestFeed {
+    name: String,
+    tx: Sender<Arc<crate::rtmp::Media>>,
+    online: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    dropping: bool,
+    dropped: u64,
+    last_warn: Option<Instant>,
+}
+
+impl DestFeed {
+    fn gone(&self) -> bool {
+        // el hilo del destino terminó (se rindió): nadie recibe ya
+        self.done.load(Ordering::Acquire)
+    }
+    fn offer(&mut self, m: &Arc<crate::rtmp::Media>, log: &Mutex<VecDeque<LogLine>>) {
+        if self.dropping && !m.is_key() {
+            self.dropped += 1;
+            return;
+        }
+        match self.tx.try_send(m.clone()) {
+            Ok(()) => {
+                if self.dropping && self.online.load(Ordering::Relaxed) && self.dropped > 0 {
+                    push_line(log, "EMISIÓN", Level::Warn, &format!("{}: la conexión no daba abasto, se descartaron {} paquetes", self.name, self.dropped));
+                }
+                self.dropping = false;
+                self.dropped = 0;
+            }
+            Err(TrySendError::Full(_)) => {
+                if self.online.load(Ordering::Relaxed) && self.last_warn.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+                    push_line(log, "EMISIÓN", Level::Warn, &format!("{}: la subida de internet no da abasto; se descartan fotogramas (baja la tasa de bits si pasa a menudo)", self.name));
+                    self.last_warn = Some(Instant::now());
+                }
+                self.dropping = true;
+                self.dropped += 1;
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// Emite a un destino RTMP y se reconecta sola si se corta (espera 2, 4, 8, 15 s…).
+#[allow(clippy::too_many_arguments)]
+fn run_destination(
+    id: u64,
+    name: &str,
+    target: &crate::rtmp::Target,
+    rx: &Receiver<Arc<crate::rtmp::Media>>,
+    info: &StreamInfo,
+    log: &Mutex<VecDeque<LogLine>>,
+    errs: &Mutex<HashSet<u64>>,
+    secrets: &[String],
+    online: &AtomicBool,
+) {
+    use crossbeam_channel::RecvTimeoutError;
+    let say = |level: Level, text: String| push_line(log, "EMISIÓN", level, &mask(&format!("{name}: {text}"), secrets));
+    // espera vaciando la cola; false = se pidió parar
+    let wait = |secs: u64| -> bool {
+        let until = Instant::now() + std::time::Duration::from_secs(secs);
+        while Instant::now() < until {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Err(RecvTimeoutError::Disconnected) => return false,
+                _ => {}
+            }
+        }
+        true
+    };
+    const MAX_FAILS: u32 = 30;
+    let mut fails = 0u32;
+    loop {
+        let proto = if target.tls { "RTMPS" } else { "RTMP" };
+        say(Level::Info, format!("conectando con {} ({proto})…", target.host));
+        let mut conn = match crate::rtmp::Conn::publish(target) {
+            Ok(c) => c,
+            Err(e) => {
+                errs.lock().insert(id);
+                fails += 1;
+                if fails >= MAX_FAILS {
+                    say(Level::Error, format!("{e}. Se deja de reintentar tras {fails} intentos."));
+                    return;
+                }
+                let secs = [2, 4, 8, 15][(fails as usize - 1).min(3)];
+                say(Level::Error, format!("{e}. Reintento en {secs} s (intento {fails})."));
+                if !wait(secs) {
+                    return;
+                }
+                continue;
+            }
+        };
+        errs.lock().remove(&id);
+        say(Level::Info, "conectado, emitiendo".into());
+        while rx.try_recv().is_ok() {} // lo viejo de la cola no sirve
+        online.store(true, Ordering::Relaxed);
+        let connected = Instant::now();
+        let r = stream_to(&mut conn, rx, info);
+        online.store(false, Ordering::Relaxed);
+        match r {
+            Ok(()) => {
+                let mb = conn.sent as f32 / 1e6;
+                conn.close();
+                say(Level::Info, format!("emisión terminada ({mb:.1} MB enviados)"));
+                return;
+            }
+            Err(e) => {
+                errs.lock().insert(id);
+                if connected.elapsed().as_secs() >= 60 {
+                    fails = 0;
+                }
+                fails += 1;
+                let secs = [2, 4, 8, 15][(fails as usize - 1).min(3)];
+                say(Level::Error, format!("se cortó la conexión: {e}. Reconectando en {secs} s…"));
+                drop(conn);
+                if fails >= MAX_FAILS || !wait(secs) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Envía la cola a una conexión ya publicada. Ok = se pidió parar; Err = falló la conexión.
+fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<Arc<crate::rtmp::Media>>, info: &StreamInfo) -> Result<(), String> {
+    use crate::rtmp::Media;
+    use crossbeam_channel::RecvTimeoutError;
+    let mut base: Option<i64> = None;
+    let mut sent_cfg: Option<Arc<Vec<u8>>> = None;
+    let mut sent_asc: Option<[u8; 2]> = None;
+    let mut last_poll = Instant::now();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(m) => match &*m {
+                Media::Video { dts, cts, key, data, config } => {
+                    if base.is_none() {
+                        if !m.is_key() {
+                            continue; // se empieza en un fotograma clave
+                        }
+                        c.metadata(info.width, info.height, info.fps, info.vkbps, info.akbps)?;
+                        base = Some(*dts);
+                    }
+                    if let Some(cfg) = config
+                        && sent_cfg.as_ref().is_none_or(|x| !Arc::ptr_eq(x, cfg))
+                    {
+                        c.video_config(cfg)?;
+                        sent_cfg = Some(cfg.clone());
+                    }
+                    let ts = ((dts - base.unwrap_or(*dts)) / 90).max(0) as u32;
+                    c.video(ts, *cts, *key, data)?;
+                }
+                Media::Audio { dts, data, asc } => {
+                    let Some(b) = base else { continue };
+                    if *dts < b {
+                        continue;
+                    }
+                    if sent_asc != Some(*asc) {
+                        c.audio_config(*asc)?;
+                        sent_asc = Some(*asc);
+                    }
+                    c.audio(((dts - b) / 90) as u32, data)?;
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        if last_poll.elapsed().as_millis() >= 250 {
+            c.poll()?;
+            last_poll = Instant::now();
+        }
+    }
+}
+
 struct EncProc {
     stats: Arc<Mutex<Stats>>,
     finished: Arc<AtomicBool>,
@@ -560,9 +850,11 @@ struct Sub {
 }
 type Subs = Arc<Mutex<Vec<Sub>>>;
 
-fn push_line(log: &Mutex<VecDeque<LogLine>>, label: &str, level: Level, text: &str) {
+pub(crate) fn push_line(log: &Mutex<VecDeque<LogLine>>, label: &str, level: Level, text: &str) {
+    let line = format!("[{}] [{label}] {text}", chrono_now());
+    log_to_file(&line);
     let mut l = log.lock();
-    l.push_back(LogLine { level, text: format!("[{}] [{label}] {text}", chrono_now()) });
+    l.push_back(LogLine { level, text: line });
     while l.len() > 1000 {
         l.pop_front();
     }
@@ -758,6 +1050,35 @@ fn parse_pmt_video(s: &[u8]) -> Option<u16> {
     None
 }
 
+/// Carpeta de registros: junto a la configuración, en `logs\`.
+pub fn log_dir() -> PathBuf {
+    crate::config::Config::path().parent().map(|p| p.join("logs")).unwrap_or_else(|| PathBuf::from("logs"))
+}
+
+/// Añade una línea al registro del día (`logs\MultiCast AAAA-MM-DD.log`); guarda los 10 últimos días.
+/// Las claves ya llegan ocultas (••••••) a esta función.
+pub fn log_to_file(line: &str) {
+    static FILE: Mutex<Option<(String, std::fs::File)>> = Mutex::new(None);
+    let day = timestamp()[..10].to_string();
+    let mut g = FILE.lock();
+    if g.as_ref().is_none_or(|(d, _)| *d != day) {
+        let dir = log_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        // borrar los más viejos
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut logs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "log")).collect();
+            logs.sort();
+            while logs.len() >= 10 {
+                let _ = std::fs::remove_file(logs.remove(0));
+            }
+        }
+        *g = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("MultiCast {day}.log"))).ok().map(|f| (day, f));
+    }
+    if let Some((_, f)) = g.as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 fn timestamp() -> String {
     // AAAA-MM-DD HH-MM-SS en hora local aproximada vía SystemTime (sin dependencias extra)
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -794,4 +1115,194 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+#[cfg(test)]
+mod tests_support {
+    pub use super::tests::{feed, probe};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Destination, Platform};
+
+    pub fn server(bin: &str, port: u16, out: &std::path::Path) -> Child {
+        let mut c = Command::new(bin);
+        c.args(["-hide_banner", "-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/prueba"), "-c", "copy", "-y"])
+            .arg(out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let ch = c.spawn().expect("ffmpeg servidor");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        ch
+    }
+
+    pub fn feed(hub: &OutputHub, s: &Settings, secs: f32, t0: &mut u64) {
+        let (w, h) = (s.width as usize, s.height as usize);
+        let frames = (secs * s.fps as f32) as u64;
+        let start = Instant::now();
+        for i in 0..frames {
+            let n = *t0 + i;
+            let mut f = vec![128u8; w * h * 3 / 2];
+            for y in 0..h {
+                for x in 0..w {
+                    f[y * w + x] = ((x + y + n as usize * 4) % 220 + 16) as u8;
+                }
+            }
+            hub.push(Arc::new(f));
+            // 48 kHz estéreo f32: tono
+            let spf = 48000 / s.fps as usize;
+            let mut a = Vec::with_capacity(spf * 8);
+            for k in 0..spf {
+                let v = ((((n as usize * spf + k) as f32) * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.2).to_le_bytes();
+                a.extend_from_slice(&v);
+                a.extend_from_slice(&v);
+            }
+            hub.push_audio(Arc::new(a));
+            let due = start + std::time::Duration::from_secs_f32((i + 1) as f32 / s.fps as f32);
+            if let Some(d) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+        }
+        *t0 += frames;
+    }
+
+    pub fn probe(bin: &str, f: &std::path::Path) -> (String, String) {
+        let probe = bin.replace("ffmpeg.exe", "ffprobe.exe").replace("ffmpeg", "ffprobe");
+        let o = Command::new(&probe).args(["-v", "error", "-show_entries", "stream=codec_name,width,height:format=duration", "-of", "compact"]).arg(f).output().unwrap();
+        let d = Command::new(bin).args(["-v", "error", "-i"]).arg(f).args(["-f", "null", "-"]).output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&d.stderr).into_owned())
+    }
+
+    /// Emisión con el cliente RTMP propio a un servidor local (FFmpeg -listen), con un corte a
+    /// mitad: debe reconectarse sola y seguir. `cargo test rtmp_local -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn rtmp_local_with_reconnect() {
+        let dir = std::env::temp_dir().join("mcs_rtmp_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let (f1, f2) = (dir.join("parte1.flv"), dir.join("parte2.flv"));
+        let s = Settings { width: 640, height: 360, fps: 30, video_bitrate: 1500, keyframe_sec: 1, x264_preset: "ultrafast".into(), ..Default::default() };
+        let bin = ffmpeg_path("");
+        let port = 19350;
+        let mut srv = server(&bin, port, &f1);
+
+        let hub = Arc::new(OutputHub::default());
+        let mut om = OutputManager::new(hub.clone());
+        let mut d = Destination::new(Platform::Custom);
+        d.name = "Local".into();
+        d.server = format!("rtmp://127.0.0.1:{port}/live");
+        d.key = "prueba".into();
+        d.enabled = true;
+        om.start(Kind::Stream, &s, &[d]).expect("start");
+        let mut t = 0;
+        feed(&hub, &s, 5.0, &mut t);
+        // corte: el servidor se cae; se levanta otro a los 2 s
+        let _ = srv.kill();
+        let _ = srv.wait();
+        feed(&hub, &s, 1.5, &mut t);
+        let mut srv2 = server(&bin, port, &f2);
+        feed(&hub, &s, 10.0, &mut t);
+        om.stop(Kind::Stream);
+        for _ in 0..50 {
+            om.poll_ended();
+            if om.sessions.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = srv2.wait();
+        for l in om.log.lock().iter() {
+            println!("{}", l.text);
+        }
+        let (p1, e1) = probe(&bin, &f1);
+        let (p2, e2) = probe(&bin, &f2);
+        println!("parte1: {p1} errores: {e1}\nparte2: {p2} errores: {e2}");
+        assert!(p1.contains("h264") && p1.contains("aac"), "parte 1 sin vídeo/audio");
+        assert!(p2.contains("h264") && p2.contains("aac"), "parte 2 sin vídeo/audio (no reconectó)");
+        assert!(om.sessions.is_empty(), "la sesión no terminó al parar");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::tests_support::*;
+    use super::*;
+    use crate::config::{Destination, Platform};
+
+    /// RTMPS: servidor TLS local (certificado de prueba) que reenvía a FFmpeg -listen.
+    /// `cargo test rtmps_local -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn rtmps_local() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join("mcs_rtmp_test");
+        let pfx = std::fs::read(dir.join("local.pfx")).expect("local.pfx");
+        let id = native_tls::Identity::from_pkcs12(&pfx, "prueba").unwrap();
+        let acc = native_tls::TlsAcceptor::new(id).unwrap();
+        let out = dir.join("rtmps.flv");
+        let bin = ffmpeg_path("");
+        let mut srv = super::tests::server(&bin, 19352, &out);
+        let l = std::net::TcpListener::bind("127.0.0.1:19353").unwrap();
+        std::thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            let mut tls = acc.accept(sock).unwrap();
+            let mut up = std::net::TcpStream::connect("127.0.0.1:19352").unwrap();
+            let _ = tls.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(5)));
+            up.set_nonblocking(true).unwrap();
+            let mut b = vec![0u8; 65536];
+            loop {
+                match tls.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        up.set_nonblocking(false).unwrap();
+                        if up.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                        up.set_nonblocking(true).unwrap();
+                    }
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+                match up.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tls.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let s = Settings { width: 640, height: 360, fps: 30, video_bitrate: 1500, keyframe_sec: 1, x264_preset: "ultrafast".into(), ..Default::default() };
+        let hub = Arc::new(OutputHub::default());
+        let mut om = OutputManager::new(hub.clone());
+        let mut d = Destination::new(Platform::Custom);
+        d.name = "Local TLS".into();
+        d.server = "rtmps://localhost:19353/live".into();
+        d.key = "prueba".into();
+        d.enabled = true;
+        om.start(Kind::Stream, &s, &[d]).expect("start");
+        let mut t = 0;
+        feed(&hub, &s, 6.0, &mut t);
+        om.stop(Kind::Stream);
+        for _ in 0..50 {
+            om.poll_ended();
+            if om.sessions.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = srv.wait();
+        for l in om.log.lock().iter().filter(|l| l.text.contains("[EMISIÓN]")) {
+            println!("{}", l.text);
+        }
+        let (p, e) = probe(&bin, &out);
+        println!("rtmps: {p} errores: {e}");
+        assert!(p.contains("h264") && p.contains("aac") && e.trim().is_empty());
+    }
 }

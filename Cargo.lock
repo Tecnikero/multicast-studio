@@ -2076,6 +2076,7 @@ dependencies = [
  "egui-wgpu",
  "embed-resource",
  "image",
+ "native-tls",
  "parking_lot 0.13.0",
  "pollster",
  "raw-window-handle",

@@ -13,7 +13,7 @@
 
 ## ¿Por qué?
 
-- **Multistream de verdad**: Twitch, YouTube, Kick, Facebook, TikTok, Trovo o tu propio servidor RTMP, **todos a la vez**. El vídeo se codifica **una sola vez** para todos los destinos y la grabación; si un destino se cae, los demás siguen.
+- **Multistream de verdad**: Twitch, YouTube, Kick, Facebook, TikTok, Trovo o tu propio servidor RTMP, **todos a la vez**. El vídeo se codifica **una sola vez** para todos los destinos y la grabación. Cliente RTMP/RTMPS propio: cada destino tiene su conexión y **se reconecta solo** si se corta, sin afectar a los demás.
 - **Ligero**: escrito en Rust, compone las escenas en la GPU y no gasta en lo que no se ve. En reposo, con una colección real de 12 overlays web, usa alrededor de **5 % de CPU**.
 - **Chat unificado**: los mensajes de Kick y Twitch en un solo panel, con la insignia de cada plataforma, el color de cada usuario y los eventos (suscripciones, regalos, hosts, follows) resaltados. Sin servicios intermedios ni cuentas extra.
 - **Trae tu configuración de OBS**: importa escenas, fuentes, audio, perfil de vídeo, destino y transición en un clic. Solo lee los archivos de OBS, nunca los modifica.
@@ -31,6 +31,7 @@
 | **Chat** | Kick y Twitch en vivo, de solo lectura |
 | **Atajos globales** | Cambiar de escena, silenciar cualquier entrada de audio o el master, e iniciar/detener emisión y grabación con el teclado, aunque estés jugando a pantalla completa (⌨ Atajos) |
 | **Seguridad** | Las claves de emisión se guardan cifradas con DPAPI de Windows y nunca aparecen en los registros |
+| **Registro** | Cada día se guarda en `%APPDATA%\\MultiCastStudio\\logs` (10 días), incluido el motivo si la app se cierra por un fallo |
 
 ## Requisitos
 
@@ -83,7 +84,7 @@ Pruebas que necesitan hardware o red (WebView2, captura, chat en vivo) están ma
 cargo test -- --ignored --nocapture
 ```
 
-Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MCS_CONFIG_DIR=<carpeta>` para usar un perfil temporal) el programa captura, compone, emite a **archivos locales** por el mismo camino que RTMP, graba, cambia de escena y se cierra solo.
+Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MCS_CONFIG_DIR=<carpeta>` para usar un perfil temporal) el programa captura, compone, emite a **archivos locales** (nunca a una cuenta real), graba, cambia de escena y se cierra solo.
 
 ## Arquitectura
 
@@ -95,7 +96,8 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 | `sources.rs` | Imágenes, texto, cámara y vídeo |
 | `stinger.rs` | Transición stinger con FFmpeg preparado de antemano |
 | `audio.rs` | Mezclador, remuestreo, puerta de ruido, limitador y medidores |
-| `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; cada salida solo copia los paquetes (multistream con `tee`) |
+| `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; la grabación solo copia los paquetes |
+| `rtmp.rs` | Cliente RTMP/RTMPS propio (MPEG-TS → FLV, AMF0, TLS de Windows) con reconexión automática por destino |
 | `hotkeys.rs` | Atajos de teclado globales (RegisterHotKey) |
 | `chat.rs` | Chat nativo de Kick (Pusher) y Twitch (IRC por WebSocket) |
 | `obsimport.rs` | Importador de colecciones y perfiles de OBS |

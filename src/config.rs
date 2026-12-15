@@ -277,6 +277,12 @@ impl Destination {
     }
     /// URL completa servidor/clave.
     pub fn url(&self) -> String {
+        let s = self.server_url();
+        if self.key.trim().is_empty() { s } else { format!("{}/{}", s, self.key.trim()) }
+    }
+
+    /// Servidor tal como se usa al conectar (sin la clave).
+    pub fn server_url(&self) -> String {
         let mut s = self.server.trim().trim_end_matches('/').to_string();
         // Kick (Amazon IVS) da el servidor sin ruta: OBS lo acepta, pero FFmpeg toma la primera
         // parte de la ruta como «app» de RTMP y usaría la clave como app. IVS espera /app/<clave>.
@@ -284,7 +290,7 @@ impl Destination {
         if host_only && (self.platform == Platform::Kick || s.contains("live-video.net")) {
             s.push_str("/app");
         }
-        if self.key.trim().is_empty() { s } else { format!("{}/{}", s, self.key.trim()) }
+        s
     }
 }
 

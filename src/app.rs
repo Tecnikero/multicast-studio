@@ -2315,7 +2315,18 @@ impl App {
             }
             Dialog::Log => {
                 let lines: Vec<_> = self.outputs.log.lock().iter().cloned().collect();
-                egui::Window::new("Registro de FFmpeg").open(&mut open).default_size([820.0, 440.0]).show(ctx, |ui| {
+                egui::Window::new("Registro").open(&mut open).default_size([820.0, 440.0]).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("📂 Abrir carpeta de registros").on_hover_text("Cada día se guarda en un archivo (se conservan 10 días): útil si la app se cierra o la emisión se corta").clicked() {
+                            let dir = crate::output::log_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        }
+                        if ui.button("📋 Copiar todo").clicked() {
+                            ui.ctx().copy_text(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
+                        }
+                    });
+                    ui.separator();
                     egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                         for l in &lines {
                             let c = match l.level {
@@ -2697,7 +2708,8 @@ impl eframe::App for App {
                 self.toast(format!("{name} se detuvo.{extra}"), false);
             } else {
                 let tail: Vec<String> = self.outputs.log.lock().iter().rev().filter(|l| l.level == Level::Error).take(2).map(|l| l.text.clone()).collect();
-                self.toast(format!("{name} terminó inesperadamente (código {:?}). {}", e.code, tail.join(" · ")), true);
+                let code = e.code.map(|c| format!(" (código {c})")).unwrap_or_default();
+                self.toast(format!("{name} terminó inesperadamente{code}. {}", tail.join(" · ")), true);
             }
         }
         self.auto_size();

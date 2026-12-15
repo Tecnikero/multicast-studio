@@ -13,6 +13,7 @@ mod hotkeys;
 mod obsimport;
 mod output;
 mod procaudio;
+mod rtmp;
 mod selftest;
 mod sources;
 mod state;
@@ -30,6 +31,14 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // si la app se cae, el motivo queda en el registro (logs\)
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = std::thread::current().name().unwrap_or("?").to_string();
+        output::log_to_file(&format!("[ERROR GRAVE] la app se cerró por un fallo interno (hilo {at}): {info}"));
+        default_hook(info);
+    }));
+    output::log_to_file(&format!("===== MultiCast Studio {} iniciado =====", env!("CARGO_PKG_VERSION")));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MultiCast Studio")
