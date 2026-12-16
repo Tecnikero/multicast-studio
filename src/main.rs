@@ -30,6 +30,31 @@ fn app_icon() -> egui::IconData {
     }
 }
 
+/// Si la app se cae en pleno directo (p. ej. la GPU se reinicia), se vuelve a abrir sola y
+/// retoma la emisión y la grabación: el corte dura unos segundos en vez de terminar el directo.
+pub fn restart_if_live() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (s, r) = (output::LIVE_STREAM.load(Ordering::Acquire), output::LIVE_RECORD.load(Ordering::Acquire));
+    let n: u32 = std::env::var("MCS_RESTARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if !(s || r) {
+        return;
+    }
+    if n >= 5 {
+        output::log_to_file("[REINICIO] demasiados fallos seguidos: no se reinicia más");
+        return;
+    }
+    let what = [(s, "stream"), (r, "record")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(",");
+    output::log_to_file(&format!("[REINICIO] la app se reinicia sola y retoma: {what}"));
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).env("MCS_RESUME", &what).env("MCS_RESTARTS", (n + 1).to_string()).spawn();
+    }
+    std::process::exit(3);
+}
+
 fn main() -> eframe::Result {
     // si la app se cae, el motivo queda en el registro (logs\)
     let default_hook = std::panic::take_hook();
@@ -37,6 +62,7 @@ fn main() -> eframe::Result {
         let at = std::thread::current().name().unwrap_or("?").to_string();
         output::log_to_file(&format!("[ERROR GRAVE] la app se cerró por un fallo interno (hilo {at}): {info}"));
         default_hook(info);
+        restart_if_live();
     }));
     output::log_to_file(&format!("===== MultiCast Studio {} iniciado =====", env!("CARGO_PKG_VERSION")));
     let options = eframe::NativeOptions {

@@ -749,3 +749,29 @@ mod url_tests {
         assert_eq!(f.url(), "C:/grabaciones/a.flv");
     }
 }
+
+#[cfg(test)]
+mod crash_cfg {
+    use super::*;
+
+    /// Prepara un perfil (MCS_CONFIG_DIR) que emite a un servidor RTMP local, para probar el
+    /// reinicio tras un fallo. `MCS_CONFIG_DIR=… cargo test make_local_profile -- --ignored`
+    #[test]
+    #[ignore]
+    fn make_local_profile() {
+        let mut c = Config::default();
+        c.settings.width = 640;
+        c.settings.height = 360;
+        c.settings.encoder = Encoder::X264;
+        c.settings.x264_preset = "ultrafast".into();
+        c.settings.record_path = std::env::temp_dir().join("mcs_crash_test");
+        let mut d = Destination::new(Platform::Custom);
+        d.name = "Local".into();
+        d.server = "rtmp://127.0.0.1:19360/live".into();
+        d.key = "prueba".into();
+        d.enabled = true;
+        c.destinations = vec![d];
+        c.save().unwrap();
+        println!("perfil en {}", Config::path().display());
+    }
+}

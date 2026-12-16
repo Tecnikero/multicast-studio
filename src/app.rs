@@ -109,6 +109,8 @@ pub struct App {
     drag_dock: Option<DockId>,
     chat: Option<crate::chat::Chat>,
     chat_edit: bool,
+    /// Tras reiniciarse por un fallo: qué retomar (emisión / grabación) y desde cuándo.
+    resume: Option<(Instant, String)>,
     /// Tipos de evento ocultos en el panel Eventos.
     ev_hidden: std::collections::HashSet<crate::chat::EventKind>,
     /// Eventos de ejemplo (botón «Probar»).
@@ -125,6 +127,15 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let rs = cc.wgpu_render_state.as_ref().expect("se requiere el backend wgpu");
+        {
+            let i = rs.adapter.get_info();
+            crate::output::log_to_file(&format!("GPU: {} ({:?}, controlador {} {})", i.name, i.backend, i.driver, i.driver_info));
+            // si la GPU se reinicia (TDR / controlador), queda el motivo y la app se reabre sola
+            rs.device.set_device_lost_callback(|reason, msg| {
+                crate::output::log_to_file(&format!("[ERROR GRAVE] se perdió la GPU ({reason:?}): {msg}"));
+                crate::restart_if_live();
+            });
+        }
         style(&cc.egui_ctx);
         let cfg = Config::load();
         let fps = cfg.settings.fps;
@@ -191,6 +202,7 @@ impl App {
             drag_dock: None,
             chat: None,
             chat_edit: false,
+            resume: std::env::var("MCS_RESUME").ok().filter(|v| !v.is_empty()).map(|v| (Instant::now(), v)),
             ev_hidden: Default::default(),
             ev_demo: Vec::new(),
             hotkeys: {
@@ -2822,6 +2834,31 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // solo para probar el reinicio: fallo provocado a los N s de emitir (MCS_CRASH_TEST=N)
+        if std::env::var("MCS_RESTARTS").is_err()
+            && let Some(n) = std::env::var("MCS_CRASH_TEST").ok().and_then(|v| v.parse::<u64>().ok())
+            && let Some(sess) = self.outputs.session(Kind::Stream)
+            && sess.started.elapsed().as_secs() >= n
+        {
+            panic!("fallo provocado para probar el reinicio");
+        }
+        // retomar lo que estaba en marcha antes del fallo (con unos segundos para que carguen las fuentes)
+        if let Some((t, what)) = &self.resume {
+            if t.elapsed().as_secs() >= 5 {
+                let what = what.clone();
+                self.resume = None;
+                if what.contains("stream") {
+                    self.start_output(Kind::Stream);
+                }
+                if what.contains("record") {
+                    self.start_output(Kind::Record);
+                }
+                crate::output::log_to_file(&format!("[REINICIO] retomado: {what}"));
+                self.toast("La app se cerró por un fallo y se reabrió sola: se retomó el directo. El motivo está en el registro.".to_string(), true);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
         // fin de sesiones de salida
         for e in self.outputs.poll_ended() {
             let name = if e.kind == Kind::Stream { "La transmisión" } else { "La grabación" };

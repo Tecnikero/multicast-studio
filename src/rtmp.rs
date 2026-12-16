@@ -517,6 +517,15 @@ const DATA_CS: u32 = 5;
 const VIDEO_CS: u32 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Tamaño del búfer de envío (o de recepción) del socket.
+pub(crate) fn set_sock_buf(s: &impl std::os::windows::io::AsRawSocket, bytes: usize, receive: bool) {
+    use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
+    let v = (bytes as i32).to_ne_bytes();
+    unsafe {
+        setsockopt(SOCKET(s.as_raw_socket() as usize), SOL_SOCKET, if receive { SO_RCVBUF } else { SO_SNDBUF }, Some(&v));
+    }
+}
+
 fn io_err(e: std::io::Error, what: &str) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
@@ -528,7 +537,8 @@ fn io_err(e: std::io::Error, what: &str) -> String {
 
 impl Conn {
     /// Conecta, hace el saludo RTMP y empieza a publicar. Devuelve un error legible.
-    pub fn publish(t: &Target) -> Result<Conn, String> {
+    /// `kbps` = tasa total de la emisión (para el tamaño del búfer de envío).
+    pub fn publish(t: &Target, kbps: u32) -> Result<Conn, String> {
         let addrs: Vec<_> = (t.host.as_str(), t.port).to_socket_addrs().map_err(|e| format!("no se encontró el servidor {} ({e}); ¿hay internet?", t.host))?.collect();
         let mut last = String::from("sin direcciones");
         let mut tcp = None;
@@ -543,6 +553,9 @@ impl Conn {
         }
         let tcp = tcp.ok_or_else(|| format!("no se pudo conectar con {}:{} ({last})", t.host, t.port))?;
         let _ = tcp.set_nodelay(true);
+        // búfer de envío de ~0,5 s de emisión: sin esto Windows lo agranda solo hasta varios MB
+        // y, si la subida no da abasto, el retraso se esconde ahí y crece sin aviso
+        set_sock_buf(&tcp, (kbps as usize * 1000 / 8 / 2).clamp(32 * 1024, 1024 * 1024), false);
         let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
         let net = if t.tls {

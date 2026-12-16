@@ -16,6 +16,17 @@ use std::time::Instant;
 
 pub type Frame = Arc<Vec<u8>>;
 
+/// ¿Hay emisión / grabación en marcha? (si la app se cae, se reinicia y la retoma)
+pub static LIVE_STREAM: AtomicBool = AtomicBool::new(false);
+pub static LIVE_RECORD: AtomicBool = AtomicBool::new(false);
+
+fn set_live(kind: Kind, on: bool) {
+    match kind {
+        Kind::Stream => LIVE_STREAM.store(on, Ordering::Release),
+        Kind::Record => LIVE_RECORD.store(on, Ordering::Release),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Stream,
@@ -597,7 +608,7 @@ impl OutputManager {
         // destinos RTMP propios: un hilo y una cola por destino
         let mut feeds = Vec::new();
         for (id, name, target) in rtmp_dests {
-            let (dtx, drx) = bounded::<Arc<crate::rtmp::Media>>(600);
+            let (dtx, drx) = bounded::<(Instant, Arc<crate::rtmp::Media>)>(600);
             let online = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicBool::new(false));
             feeds.push(DestFeed { name: name.clone(), tx: dtx, online: online.clone(), done: done.clone(), dropping: false, dropped: 0, last_warn: None });
@@ -667,6 +678,7 @@ impl OutputManager {
         }
         self.push_log(kind, Level::Info, format!("Iniciado ({}x{} @ {} fps, {}; codificador compartido)", s.width, s.height, s.fps, s.encoder.label()));
         self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code, child: child_arc });
+        set_live(kind, true);
         Ok(())
     }
 
@@ -687,6 +699,7 @@ impl OutputManager {
     }
 
     pub fn stop(&mut self, kind: Kind) {
+        set_live(kind, false);
         if let Some(e) = &self.enc {
             e.subs.lock().retain(|s| s.kind != kind); // suelta el Sender -> la salida cierra stdin
         }
@@ -711,6 +724,7 @@ impl OutputManager {
         while i < self.sessions.len() {
             if self.sessions[i].finished.load(Ordering::Acquire) {
                 let s = self.sessions.remove(i);
+                set_live(s.kind, false);
                 if let Some(e) = &self.enc {
                     e.subs.lock().retain(|x| x.kind != s.kind);
                 }
@@ -770,7 +784,7 @@ struct StreamInfo {
 /// clave, como hace OBS, para que el resto de destinos y la grabación no se vean afectados.
 struct DestFeed {
     name: String,
-    tx: Sender<Arc<crate::rtmp::Media>>,
+    tx: Sender<(Instant, Arc<crate::rtmp::Media>)>,
     online: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     dropping: bool,
@@ -788,7 +802,7 @@ impl DestFeed {
             self.dropped += 1;
             return;
         }
-        match self.tx.try_send(m.clone()) {
+        match self.tx.try_send((Instant::now(), m.clone())) {
             Ok(()) => {
                 if self.dropping && self.online.load(Ordering::Relaxed) && self.dropped > 0 {
                     push_line(log, "EMISIÓN", Level::Warn, &format!("{}: la conexión no daba abasto, se descartaron {} paquetes", self.name, self.dropped));
@@ -815,7 +829,7 @@ fn run_destination(
     id: u64,
     name: &str,
     target: &crate::rtmp::Target,
-    rx: &Receiver<Arc<crate::rtmp::Media>>,
+    rx: &Receiver<(Instant, Arc<crate::rtmp::Media>)>,
     info: &StreamInfo,
     log: &Mutex<VecDeque<LogLine>>,
     errs: &Mutex<HashSet<u64>>,
@@ -840,7 +854,7 @@ fn run_destination(
     loop {
         let proto = if target.tls { "RTMPS" } else { "RTMP" };
         say(Level::Info, format!("conectando con {} ({proto})…", target.host));
-        let mut conn = match crate::rtmp::Conn::publish(target) {
+        let mut conn = match crate::rtmp::Conn::publish(target, info.vkbps + info.akbps) {
             Ok(c) => c,
             Err(e) => {
                 errs.lock().insert(id);
@@ -862,7 +876,7 @@ fn run_destination(
         while rx.try_recv().is_ok() {} // lo viejo de la cola no sirve
         online.store(true, Ordering::Relaxed);
         let connected = Instant::now();
-        let r = stream_to(&mut conn, rx, info);
+        let r = stream_to(&mut conn, rx, info, &|t| say(Level::Warn, t));
         online.store(false, Ordering::Relaxed);
         match r {
             Ok(()) => {
@@ -888,17 +902,41 @@ fn run_destination(
     }
 }
 
+/// Si la subida no da abasto, lo pendiente se va acumulando y el directo llega cada vez más
+/// tarde. Como OBS: pasado este retraso se descarta hasta el próximo fotograma clave reciente.
+const MAX_BACKLOG: f32 = 2.0;
+
 /// Envía la cola a una conexión ya publicada. Ok = se pidió parar; Err = falló la conexión.
-fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<Arc<crate::rtmp::Media>>, info: &StreamInfo) -> Result<(), String> {
+fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<(Instant, Arc<crate::rtmp::Media>)>, info: &StreamInfo, warn: &dyn Fn(String)) -> Result<(), String> {
     use crate::rtmp::Media;
     use crossbeam_channel::RecvTimeoutError;
     let mut base: Option<i64> = None;
     let mut sent_cfg: Option<Arc<Vec<u8>>> = None;
     let mut sent_asc: Option<[u8; 2]> = None;
     let mut last_poll = Instant::now();
+    let mut catching_up = false;
+    let (mut skipped, mut last_warn) = (0u64, None::<Instant>);
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(m) => match &*m {
+            Ok((at, m)) => {
+                let age = at.elapsed().as_secs_f32();
+                if !catching_up && age > MAX_BACKLOG {
+                    catching_up = true;
+                    if last_warn.is_none_or(|t: Instant| t.elapsed().as_secs() >= 30) {
+                        warn(format!("la subida va {age:.1} s atrasada: se descartan fotogramas para volver al directo (si pasa a menudo, baja la tasa de bits)"));
+                        last_warn = Some(Instant::now());
+                    }
+                }
+                if catching_up {
+                    if m.is_key() && age < 0.5 {
+                        catching_up = false;
+                    } else {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                let _ = skipped;
+                match &*m {
                 Media::Video { dts, cts, key, data, config } => {
                     if base.is_none() {
                         if !m.is_key() {
@@ -927,7 +965,8 @@ fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<Arc<crate::rtmp::Media>>, 
                     }
                     c.audio(((dts - b) / 90) as u32, data)?;
                 }
-            },
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -1438,6 +1477,82 @@ mod tests {
         assert!(p1.contains("h264") && p1.contains("aac"), "parte 1 sin vídeo/audio");
         assert!(p2.contains("h264") && p2.contains("aac"), "parte 2 sin vídeo/audio (no reconectó)");
         assert!(om.sessions.is_empty(), "la sesión no terminó al parar");
+    }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::tests_support::*;
+    use super::*;
+    use crate::config::{Destination, Platform};
+
+    /// Subida más lenta que la tasa de bits: el retraso no debe crecer sin límite.
+    /// `cargo test slow_upload -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn slow_upload_keeps_latency_bounded() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join("mcs_rtmp_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("lento.flv");
+        let bin = ffmpeg_path("");
+        let mut srv = super::tests::server(&bin, 19370, &out);
+        // proxy que deja pasar ~150 kbit/s hacia el servidor (la emisión usa ~350)
+        let l = std::net::TcpListener::bind("127.0.0.1:19371").unwrap();
+        // como un enlace real: el lado remoto no acumula megas (antes de aceptar: fija la ventana)
+        crate::rtmp::set_sock_buf(&l, 32 * 1024, true);
+        std::thread::spawn(move || {
+            let (mut a, _) = l.accept().unwrap();
+            let up = std::net::TcpStream::connect("127.0.0.1:19370").unwrap();
+            let mut up_r = up.try_clone().unwrap();
+            let mut a_w = a.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = up_r.read(&mut b) {
+                    if n == 0 || a_w.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut up = up;
+            let mut b = [0u8; 7500];
+            loop {
+                match a.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if up.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100 * n as u64 / 1875));
+                    }
+                }
+            }
+        });
+        let s = Settings { width: 640, height: 360, fps: 30, video_bitrate: 1500, keyframe_sec: 1, x264_preset: "ultrafast".into(), ..Default::default() };
+        let hub = Arc::new(OutputHub::default());
+        let mut om = OutputManager::new(hub.clone());
+        let mut d = Destination::new(Platform::Custom);
+        d.name = "Lento".into();
+        d.server = "rtmp://127.0.0.1:19371/live".into();
+        d.key = "prueba".into();
+        d.enabled = true;
+        om.start(Kind::Stream, &s, &[d]).expect("start");
+        let mut t = 0;
+        feed(&hub, &s, 25.0, &mut t);
+        om.stop(Kind::Stream);
+        for _ in 0..50 {
+            om.poll_ended();
+            if om.sessions.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = srv.kill();
+        let warns: Vec<String> = om.log.lock().iter().filter(|l| l.text.contains("[EMISIÓN]")).map(|l| l.text.clone()).collect();
+        for w in &warns {
+            println!("{w}");
+        }
+        assert!(warns.iter().any(|w| w.contains("atrasada")), "no detectó el atraso");
     }
 }
 
