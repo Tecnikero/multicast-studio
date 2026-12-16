@@ -61,8 +61,10 @@ impl OutputHub {
     pub fn push(&self, f: Frame) {
         let now = Instant::now();
         for (_, tx) in self.sinks.lock().iter() {
+            crate::diag::queue(crate::diag::Stage::HubVideo, tx.len());
             if let Err(TrySendError::Full(_)) = tx.try_send((now, f.clone())) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                crate::diag::event(crate::diag::Stage::HubVideo, 0, 1);
             }
         }
     }
@@ -73,8 +75,10 @@ impl OutputHub {
     pub fn push_audio(&self, f: Frame) {
         let now = Instant::now();
         for (_, tx) in self.audio_sinks.lock().iter() {
+            crate::diag::queue(crate::diag::Stage::HubAudio, tx.len());
             if let Err(TrySendError::Full(_)) = tx.try_send((now, f.clone())) {
                 self.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                crate::diag::event(crate::diag::Stage::HubAudio, 0, 1);
             }
         }
     }
@@ -346,6 +350,7 @@ impl OutputManager {
             let (t0, sync) = (t0.clone(), sync.clone());
             let period = 1.0 / s.fps.max(1) as f64;
             std::thread::spawn(move || {
+                crate::diag::name_thread("ffmpeg-entrada-video");
                 let mut stdin = stdin;
                 let Ok((first_t, first)) = rx.recv() else { return };
                 let _ = t0.set(first_t);
@@ -354,23 +359,30 @@ impl OutputManager {
                 }
                 let mut last = first;
                 let mut next = 1u64; // índice del próximo fotograma a escribir
+                use crate::diag::{self, Stage};
                 while let Ok((t, f)) = rx.recv() {
                     let idx = (t.saturating_duration_since(first_t).as_secs_f64() / period).round() as u64;
                     if idx < next {
                         sync.video_skip.fetch_add(1, Ordering::Relaxed);
+                        diag::event(Stage::FfVideoOmitidos, 1, 0);
                         continue; // llegó otro para el mismo hueco
                     }
                     // hueco (el compositor se atrasó): repetir el último fotograma
                     let gap = (idx - next).min(600);
                     for _ in 0..gap {
+                        let tw = diag::now();
                         if stdin.write_all(&last).is_err() {
                             return;
                         }
+                        diag::since_bytes(Stage::FfVideo, tw, last.len());
                     }
                     sync.video_dup.fetch_add(gap, Ordering::Relaxed);
+                    diag::event(Stage::FfVideoRepetidos, gap, 0);
+                    let tw = diag::now();
                     if stdin.write_all(&f).is_err() {
                         return;
                     }
+                    diag::since_bytes(Stage::FfVideo, tw, f.len());
                     last = f;
                     next = idx + 1;
                 }
@@ -382,6 +394,7 @@ impl OutputManager {
             let log = self.log.clone();
             let (t0, sync) = (t0.clone(), sync.clone());
             std::thread::spawn(move || {
+                crate::diag::name_thread("ffmpeg-entrada-audio");
                 let Some(mut sock) = accept_timeout(&audio_l) else {
                     push_line(&log, ENC_LABEL, Level::Error, "FFmpeg no abrió la entrada de audio");
                     while arx.recv().is_ok() {}
@@ -415,9 +428,11 @@ impl OutputManager {
                         sync.audio_drop.fetch_add(n as u64, Ordering::Relaxed);
                         continue;
                     }
+                    let tw = crate::diag::now();
                     if sock.write_all(&f).is_err() {
                         break;
                     }
+                    crate::diag::since_bytes(crate::diag::Stage::FfAudio, tw, f.len());
                     written += n;
                 }
                 let _ = sock.shutdown(std::net::Shutdown::Write);
@@ -452,6 +467,7 @@ impl OutputManager {
         {
             let (subs, log) = (subs.clone(), self.log.clone());
             std::thread::spawn(move || {
+                crate::diag::name_thread("ffmpeg-salida-reparto");
                 if let Some(sock) = accept_timeout(&ts_l) {
                     distribute(sock, &subs, &log);
                 }
@@ -636,6 +652,7 @@ impl OutputManager {
             let guard = alive;
             let native = !feeds.is_empty();
             std::thread::spawn(move || {
+                crate::diag::name_thread("salida-sesion");
                 let _guard = guard;
                 let mut stdin = stdin;
                 let mut feeds = feeds;
@@ -648,10 +665,15 @@ impl OutputManager {
                 let mut gops: VecDeque<(usize, i64)> = VecDeque::new();
                 let (mut gop_bytes, mut gop_start) = (0usize, None::<i64>);
                 while let Ok(f) = rx.recv() {
+                    crate::diag::queue(crate::diag::Stage::SalidaSesion, rx.len());
+                    let tw = crate::diag::now();
                     if let Some(si) = stdin.as_mut()
                         && si.write_all(&f).is_err()
                     {
                         stdin = None;
+                    }
+                    if stdin.is_some() {
+                        crate::diag::since_bytes(crate::diag::Stage::Grabacion, tw, f.len());
                     }
                     if !feeds.is_empty() {
                         demux.push(&f, &mut |m| {
@@ -821,6 +843,7 @@ impl DestFeed {
     fn offer(&mut self, m: &Arc<crate::rtmp::Media>, log: &Mutex<VecDeque<LogLine>>) {
         if self.dropping && !m.is_key() {
             self.dropped += 1;
+            crate::diag::event(crate::diag::Stage::RtmpCola, 0, 1);
             return;
         }
         match self.tx.try_send((Instant::now(), m.clone())) {
@@ -838,6 +861,7 @@ impl DestFeed {
                 }
                 self.dropping = true;
                 self.dropped += 1;
+                crate::diag::event(crate::diag::Stage::RtmpCola, 0, 1);
             }
             Err(TrySendError::Disconnected(_)) => {}
         }
@@ -948,14 +972,17 @@ fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<(Instant, Arc<crate::rtmp:
                         last_warn = Some(Instant::now());
                     }
                 }
+                crate::diag::queue(crate::diag::Stage::RtmpCola, rx.len());
                 if catching_up {
                     if m.is_key() && age < 0.5 {
                         catching_up = false;
                     } else {
                         skipped += 1;
+                        crate::diag::event(crate::diag::Stage::RtmpCola, 0, 1);
                         continue;
                     }
                 }
+                let t_send = crate::diag::now();
                 let _ = skipped;
                 match &*m {
                 Media::Video { dts, cts, key, data, config } => {
@@ -987,6 +1014,7 @@ fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<(Instant, Arc<crate::rtmp:
                     c.audio(((dts - b) / 90) as u32, data)?;
                 }
                 }
+                crate::diag::since_bytes(crate::diag::Stage::Rtmp, t_send, m.len());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -1101,6 +1129,7 @@ fn distribute(mut sock: std::net::TcpStream, subs: &Subs, log: &Arc<Mutex<VecDeq
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
+        crate::diag::time(crate::diag::Stage::FfLectura, std::time::Duration::ZERO, n);
         have += n;
         let full = have / P * P;
         if full == 0 {
@@ -1242,11 +1271,16 @@ pub fn log_to_file(line: &str) {
     }
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     // AAAA-MM-DD HH-MM-SS en hora local aproximada vía SystemTime (sin dependencias extra)
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (y, mo, d, h, mi, s) = civil(secs as i64 + local_offset_secs());
     format!("{y:04}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}")
+}
+
+/// Hora local HH:MM:SS.
+pub fn clock_hms() -> String {
+    chrono_now()
 }
 
 /// Hora local HH:MM.

@@ -53,6 +53,14 @@ struct Targets {
     padded: u32,
 }
 
+/// Marcas de tiempo de la GPU para el diagnóstico: 0-1 escena, 2-3 NV12.
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f32,
+}
+
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -66,6 +74,7 @@ pub struct Compositor {
     white_bind: wgpu::BindGroup,
     textures: HashMap<u64, SrcTex>,
     targets: Option<Targets>,
+    gpu_timer: Option<GpuTimer>,
     generation: u64,
 }
 
@@ -209,8 +218,18 @@ impl Compositor {
             sampler,
             textures: HashMap::new(),
             targets: None,
+            gpu_timer: None,
             generation: 0,
         };
+        if me.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let buf = |label, usage| me.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 32, usage, mapped_at_creation: false });
+            me.gpu_timer = Some(GpuTimer {
+                set: me.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("diag"), ty: wgpu::QueryType::Timestamp, count: 4 }),
+                resolve: buf("diag-resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+                read: buf("diag-read", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+                period_ns: me.queue.get_timestamp_period(),
+            });
+        }
         let (_t, white_bind) = me.make_src_texture(1, 1, Some(&[255, 255, 255, 255]));
         me.white_bind = white_bind;
         std::mem::forget(_t); // la textura blanca vive toda la ejecución
@@ -390,7 +409,9 @@ impl Compositor {
                 t.seq = seq;
                 t.fmt = frame.fmt;
                 let tex = t.tex.clone();
+                let tu = crate::diag::now();
                 self.upload(&tex, tw, th, &frame.rgba);
+                crate::diag::since_bytes(crate::diag::Stage::CompSubida, tu, frame.rgba.len());
                 drop(frame);
                 feed.release(seq);
             }
@@ -400,8 +421,10 @@ impl Compositor {
         Some(Draw { bind: DrawBind::Src(id), u })
     }
 
-    /// Renderiza un frame. Devuelve NV12 si `want_nv12`.
-    fn render(&mut self, shared: &SharedRef, sources: &Mutex<SourceManager>, preview: &Mutex<Preview>, want_nv12: bool) -> Option<Vec<u8>> {
+    /// Renderiza un frame. Si `want_nv12`, deja el NV12 en `out` (reutiliza su memoria) y devuelve true.
+    fn render(&mut self, shared: &SharedRef, sources: &Mutex<SourceManager>, preview: &Mutex<Preview>, want_nv12: bool, out: &mut Vec<u8>) -> bool {
+        use crate::diag::{self, Stage};
+        let t_prep = diag::now();
         let (w, h, scenes_to_draw, fade, stinger) = {
             let mut s = shared.lock();
             let (w, h) = (s.cfg.settings.width.max(2) & !1, s.cfg.settings.height.max(2) & !1);
@@ -481,6 +504,14 @@ impl Compositor {
             self.queue.write_buffer(&self.uniform_buf, 0, &bytes);
         }
 
+        diag::since(Stage::CompPreparacion, t_prep);
+        let t_enc = diag::now();
+        // marcas de la GPU: solo midiendo y cuando hay lectura de vuelta (se leen con ella)
+        let gt = self.gpu_timer.as_ref().filter(|_| want_nv12 && t_enc.is_some());
+        let tw = |begin: Option<u32>, end: Option<u32>| {
+            gt.map(|g| wgpu::RenderPassTimestampWrites { query_set: &g.set, beginning_of_pass_write_index: begin, end_of_pass_write_index: end })
+        };
+        let last_scene = passes.len().saturating_sub(1);
         let t = self.targets.as_ref().unwrap();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let clear = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store };
@@ -491,12 +522,14 @@ impl Compositor {
                 DrawBind::Temp => &t.temp_bind,
             }
         };
-        for pass in &passes {
+        for (pi, pass) in passes.iter().enumerate() {
             let Pass::Scene { target_temp, draws: range } = pass;
             let view = if *target_temp { &t.temp_view } else { &t.program_view };
+            let end = (pi == last_scene && fade_draw.is_none()).then_some(1);
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: clear })],
+                timestamp_writes: tw((pi == 0).then_some(0), end),
                 ..Default::default()
             });
             rp.set_pipeline(&self.quad);
@@ -520,6 +553,7 @@ impl Compositor {
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
+                timestamp_writes: tw(None, Some(1)),
                 ..Default::default()
             });
             rp.set_pipeline(&self.quad);
@@ -530,14 +564,16 @@ impl Compositor {
 
         if !want_nv12 {
             self.queue.submit([enc.finish()]);
-            return None;
+            diag::since(Stage::CompEnvio, t_enc);
+            return false;
         }
 
         // 2) RGB -> NV12 en la GPU
-        for (pipe, view) in [(&self.pipe_y, &t.y_view), (&self.pipe_uv, &t.uv_view)] {
+        for (k, (pipe, view)) in [(&self.pipe_y, &t.y_view), (&self.pipe_uv, &t.uv_view)].into_iter().enumerate() {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nv12"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: clear })],
+                timestamp_writes: if k == 0 { tw(Some(2), None) } else { tw(None, Some(3)) },
                 ..Default::default()
             });
             rp.set_pipeline(pipe);
@@ -555,10 +591,19 @@ impl Compositor {
                 wgpu::Extent3d { width: tw, height: rows, depth_or_array_layers: 1 },
             );
         }
+        if let Some(g) = gt {
+            enc.resolve_query_set(&g.set, 0..4, &g.resolve, 0);
+            enc.copy_buffer_to_buffer(&g.resolve, 0, &g.read, 0, 32);
+        }
         self.queue.submit([enc.finish()]);
+        diag::since(Stage::CompEnvio, t_enc);
 
         // 3) leer de vuelta y quitar el relleno de filas
+        let t_wait = diag::now();
         let ok = Arc::new(AtomicBool::new(true));
+        if let Some(g) = gt {
+            g.read.map_async(wgpu::MapMode::Read, .., |_| {});
+        }
         for buf in [&t.y_buf, &t.uv_buf] {
             let ok = ok.clone();
             buf.map_async(wgpu::MapMode::Read, .., move |r| {
@@ -568,7 +613,23 @@ impl Compositor {
             });
         }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+        diag::since(Stage::CompEsperaGpu, t_wait);
+        if let Some(g) = gt {
+            if let Ok(v) = g.read.get_mapped_range(..) {
+                let ts: Vec<u64> = v.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+                let ns = |a: u64, b: u64| Duration::from_nanos((b.saturating_sub(a) as f32 * g.period_ns) as u64);
+                if ts[1] > ts[0] {
+                    diag::time(Stage::CompGpuEscena, ns(ts[0], ts[1]), 0);
+                }
+                if ts[3] > ts[2] {
+                    diag::time(Stage::CompGpuNv12, ns(ts[2], ts[3]), 0);
+                }
+            }
+            g.read.unmap();
+        }
+        let t_copy = diag::now();
+        out.clear();
+        out.reserve((w * h * 3 / 2) as usize);
         if ok.load(Ordering::Relaxed) {
             for (buf, rows) in [(&t.y_buf, h), (&t.uv_buf, h / 2)] {
                 if let Ok(view) = buf.get_mapped_range(..) {
@@ -581,7 +642,8 @@ impl Compositor {
         }
         t.y_buf.unmap();
         t.uv_buf.unmap();
-        (out.len() == (w * h * 3 / 2) as usize).then_some(out)
+        diag::since_bytes(Stage::CompCopiaNv12, t_copy, out.len());
+        out.len() == (w * h * 3 / 2) as usize
     }
 
     fn gc(&mut self, shared: &SharedRef, sources: &Mutex<SourceManager>) {
@@ -591,6 +653,77 @@ impl Compositor {
         let alive: std::collections::HashSet<u64> = ids.iter().filter_map(|id| src.feed(*id)).map(|f| Arc::as_ptr(&f) as usize as u64).collect();
         drop(src);
         self.textures.retain(|id, _| alive.contains(id) || (tr && *id == crate::stinger::STINGER_ID));
+    }
+}
+
+/// Búferes NV12 reutilizables: uno nuevo de 3 MB por fotograma (a 1080p) obliga a Windows a
+/// entregar y poner a cero memoria nueva 60 veces por segundo. Se reutiliza uno cuando nadie más
+/// lo tiene (el codificador ya lo escribió). Acotado a `RING`: si están todos en uso se reserva
+/// uno suelto, como antes (sin colas ni retraso añadidos).
+#[derive(Default)]
+struct Nv12Pool {
+    ring: Vec<Arc<Vec<u8>>>,
+}
+
+impl Nv12Pool {
+    const RING: usize = 8;
+
+    /// Un búfer libre (con su memoria) y su posición, o uno vacío nuevo.
+    fn take(&mut self) -> (Option<usize>, Vec<u8>) {
+        let slot = self.ring.iter().position(|a| Arc::strong_count(a) == 1 && Arc::weak_count(a) == 0);
+        let buf = slot.and_then(|i| Arc::get_mut(&mut self.ring[i]).map(std::mem::take)).unwrap_or_default();
+        (slot, buf)
+    }
+
+    /// Devuelve el fotograma ya enviado; `keep` = guardarlo para reutilizarlo.
+    fn put(&mut self, slot: Option<usize>, frame: Arc<Vec<u8>>, keep: bool) {
+        match slot {
+            Some(i) => self.ring[i] = frame,
+            None if keep && self.ring.len() < Self::RING => self.ring.push(frame),
+            None => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ring.clear();
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn reuses_only_free_buffers_and_stays_bounded() {
+        let mut p = Nv12Pool::default();
+        // primer fotograma: nada que reutilizar
+        let (s, mut b) = p.take();
+        assert!(s.is_none() && b.capacity() == 0);
+        b.extend_from_slice(&[1u8; 1000]);
+        let f = Arc::new(b);
+        let held = f.clone(); // el codificador aún lo tiene
+        p.put(s, f, true);
+        // en uso: no se toca
+        let (s2, b2) = p.take();
+        assert!(s2.is_none() && b2.capacity() == 0);
+        drop(held);
+        p.put(s2, Arc::new(b2), true);
+        // libre: se reutiliza con su memoria y el contenido es suyo (nadie más lo ve)
+        let (s3, b3) = p.take();
+        assert_eq!(s3, Some(0));
+        assert!(b3.capacity() >= 1000);
+        p.put(s3, Arc::new(b3), true);
+        // acotado: con todos en uso no crece más allá de RING
+        let mut keep = Vec::new();
+        for _ in 0..20 {
+            let (s, b) = p.take();
+            let f = Arc::new(b);
+            keep.push(f.clone());
+            p.put(s, f, true);
+        }
+        assert!(p.ring.len() <= Nv12Pool::RING);
+        p.clear();
+        assert!(p.ring.is_empty());
     }
 }
 
@@ -613,6 +746,7 @@ pub fn spawn(
             let mut last_gc = Instant::now();
             let mut fps_count = 0u32;
             let mut fps_t = Instant::now();
+            let mut pool = Nv12Pool::default();
             loop {
                 let want = hub.active();
                 let fps = {
@@ -628,9 +762,17 @@ pub fn spawn(
                 };
                 let frame = Duration::from_secs_f64(1.0 / fps as f64);
                 let t0 = Instant::now();
-                if let Some(nv12) = comp.render(&shared, &sources, &preview, want) {
-                    hub.push(Arc::new(nv12));
+                if !want || crate::diag::legacy() {
+                    pool.clear(); // sin salidas: devolver la memoria
                 }
+                let (slot, mut buf) = pool.take();
+                let ok = comp.render(&shared, &sources, &preview, want, &mut buf);
+                let nv12 = Arc::new(buf);
+                if ok {
+                    hub.push(nv12.clone());
+                }
+                pool.put(slot, nv12, want && ok && !crate::diag::legacy());
+                crate::diag::time(crate::diag::Stage::CompFotograma, t0.elapsed(), 0);
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 fps_count += 1;
                 {
@@ -652,8 +794,13 @@ pub fn spawn(
                 let now = Instant::now();
                 if next > now {
                     std::thread::sleep(next - now);
-                } else if now - next > frame * 4 {
-                    next = now; // muy atrasados: re-sincronizar
+                } else {
+                    if now - next > frame {
+                        crate::diag::event(crate::diag::Stage::CompAtraso, 1, 0); // vuelta más larga que un fotograma
+                    }
+                    if now - next > frame * 4 {
+                        next = now; // muy atrasados: re-sincronizar
+                    }
                 }
             }
         })

@@ -49,6 +49,10 @@ impl Feed {
         *self.size.lock() = (f.width, f.height);
         {
             let mut fr = self.frame.lock();
+            if fr.is_some() {
+                // el compositor no llegó a usar el anterior
+                crate::diag::event(crate::diag::Stage::CapSobrescritos, 0, 1);
+            }
             *fr = Some(Arc::new(f));
             self.seq.store(GLOBAL_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Release);
         }
@@ -419,6 +423,7 @@ fn spawn_reader(
     if let Some((listener, input)) = audio {
         let stop = stop.clone();
         std::thread::spawn(move || {
+            crate::diag::name_thread("fuente-ffmpeg-audio");
             let _ = listener.set_nonblocking(true);
             let sock = loop {
                 if stop.load(Ordering::Acquire) {
@@ -452,6 +457,7 @@ fn spawn_reader(
         let stop = stop.clone();
         let child_slot = child_slot.clone();
         std::thread::spawn(move || {
+            crate::diag::name_thread("fuente-ffmpeg");
             let frame_len = (w * h * 4) as usize;
             let mut last_err = String::new();
             for args in variants {

@@ -32,6 +32,7 @@
 | **Atajos globales** | Cambiar de escena, silenciar cualquier entrada de audio o el master, e iniciar/detener emisión y grabación con el teclado, aunque estés jugando a pantalla completa (⌨ Atajos) |
 | **Seguridad** | Las claves de emisión se guardan cifradas con DPAPI de Windows y nunca aparecen en los registros |
 | **Registro** | Cada día se guarda en `%APPDATA%\MultiCastStudio\logs` (10 días), incluido el motivo si la app se cierra por un fallo |
+| **Diagnóstico de rendimiento** | Opcional (Registro → «Medir rendimiento»): CSV por segundo con el tiempo de cada etapa (captura, compositor, GPU, FFmpeg, red) y la CPU de cada hilo. Ver [docs/performance](docs/performance/FASE1_INSTRUMENTACION.md) |
 
 ## Requisitos
 

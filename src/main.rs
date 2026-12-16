@@ -7,6 +7,7 @@ mod browser;
 mod chat;
 mod compositor;
 mod config;
+mod diag;
 mod docks;
 mod dxgicap;
 mod hotkeys;
@@ -65,7 +66,28 @@ fn main() -> eframe::Result {
         restart_if_live();
     }));
     output::log_to_file(&format!("===== MultiCast Studio {} iniciado =====", env!("CARGO_PKG_VERSION")));
+    diag::name_thread("interfaz");
+    if diag::legacy() {
+        output::log_to_file("[DIAGNÓSTICO] MCS_PERF_LEGACY=1: optimizaciones de rendimiento desactivadas (comparación A/B)");
+    }
+    if std::env::var("MCS_DIAG").is_ok_and(|v| v == "1")
+        && let Err(e) = diag::start()
+    {
+        output::log_to_file(&format!("[DIAGNÓSTICO] {e}"));
+    }
+    // marcas de tiempo de la GPU (solo para el diagnóstico de rendimiento) si el adaptador las tiene;
+    // el resto de la configuración es la de eframe por defecto
+    let mut wgpu_options = eframe::NativeOptions::default().wgpu_options;
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut wgpu_options.wgpu_setup {
+        let base = c.device_descriptor.clone();
+        c.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut d = base(adapter);
+            d.required_features |= adapter.features() & eframe::wgpu::Features::TIMESTAMP_QUERY;
+            d
+        });
+    }
     let options = eframe::NativeOptions {
+        wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title("MultiCast Studio")
             .with_inner_size([1600.0, 960.0])

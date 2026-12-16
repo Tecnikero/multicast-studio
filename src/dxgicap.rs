@@ -272,8 +272,10 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
             if !wait.is_zero() {
                 std::thread::sleep(wait);
             }
+            let t_acq = crate::diag::now();
             match api.acquire_next_frame(100) {
                 Ok(mut frame) => {
+                    crate::diag::since(crate::diag::Stage::CapEspera, t_acq);
                     last = Instant::now();
                     let subs: Vec<Arc<Sub>> = hub.subs.lock().iter().filter(|s| s.feed.wanted()).cloned().collect();
                     if subs.is_empty() {
@@ -297,6 +299,7 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                         if x1 <= x0 + 1 || y1 <= y0 + 1 {
                             continue; // ventana fuera de la pantalla
                         }
+                        let t_copy = crate::diag::now();
                         let full = (x0, y0, x1, y1) == (0, 0, mw, mh);
                         let buf = if full { frame.buffer() } else { frame.buffer_crop(x0, y0, x1, y1) };
                         let Ok(buf) = buf else { continue };
@@ -306,6 +309,8 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                             continue;
                         }
                         let mut px = data.to_vec();
+                        crate::diag::since_bytes(crate::diag::Stage::CapCopia, t_copy, px.len());
+                        let _cur = crate::diag::scope(crate::diag::Stage::CapCursor);
                         if cursor {
                             let img = cursors.entry(ci.hCursor.0 as isize).or_insert_with(|| render_cursor(ci.hCursor));
                             if let Some(c) = img {
@@ -314,6 +319,7 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                                 blend_cursor(&mut px, w, h, is_bgra, c, x, y);
                             }
                         }
+                        drop(_cur);
                         sub.feed.publish(FrameData { width: w, height: h, rgba: px, fmt: if is_bgra { 1 } else { 0 } });
                     }
                 }

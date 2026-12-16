@@ -169,7 +169,13 @@ impl App {
                     let mut l = last.lock();
                     if l.elapsed() + Duration::from_millis(2) >= Duration::from_micros(1_000_000 / fps as u64) {
                         *l = Instant::now();
-                        ctx.request_repaint();
+                        // con retraso > 0 egui dibuja UN fotograma; `request_repaint()` dibuja dos
+                        // («para que se asiente»): la interfaz iba al doble de los FPS de la vista previa
+                        if crate::diag::legacy() {
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(1));
+                        }
                     }
                 }
             },
@@ -2343,6 +2349,29 @@ impl App {
                         if ui.button("📋 Copiar todo").clicked() {
                             ui.ctx().copy_text(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
                         }
+                        ui.separator();
+                        match crate::diag::file() {
+                            None => {
+                                if ui.button("📈 Medir rendimiento").on_hover_text("Guarda cada segundo, en un CSV, cuánto tarda cada etapa (captura, compositor, GPU, FFmpeg, red) y la CPU de cada hilo. Úsalo mientras juegas y emites; luego detenlo.").clicked() {
+                                    match crate::diag::start() {
+                                        Ok(f) => crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Info, &format!("midiendo rendimiento en {}", f.display())),
+                                        Err(e) => crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Error, &e),
+                                    }
+                                }
+                            }
+                            Some(f) => {
+                                ui.label(egui::RichText::new("● midiendo").color(egui::Color32::from_rgb(230, 80, 80)));
+                                if ui.button("⏹ Detener medición").clicked() {
+                                    crate::diag::stop();
+                                    crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Info, &format!("medición guardada en {}", f.display()));
+                                }
+                            }
+                        }
+                        if ui.button("📂 Mediciones").on_hover_text("Abre la carpeta de los CSV de rendimiento").clicked() {
+                            let dir = crate::diag::dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        }
                     });
                     ui.separator();
                     egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
@@ -2833,7 +2862,13 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _diag = crate::diag::scope(crate::diag::Stage::Interfaz);
         let ctx = ui.ctx().clone();
+        if crate::diag::on() {
+            for c in ctx.repaint_causes() {
+                crate::diag::repaint_cause(c.file, c.line);
+            }
+        }
         // solo para probar el reinicio: fallo provocado a los N s de emitir (MCS_CRASH_TEST=N)
         if std::env::var("MCS_RESTARTS").is_err()
             && let Some(n) = std::env::var("MCS_CRASH_TEST").ok().and_then(|v| v.parse::<u64>().ok())

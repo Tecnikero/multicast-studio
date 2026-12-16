@@ -239,8 +239,10 @@ impl SelfTest {
                         s.cfg.chat.kick = k;
                     }
                     s.cfg.settings.record_path = self.dir.clone();
-                    if std::env::var("MCS_SELFTEST_ENCODER").as_deref() == Ok("qsv") {
-                        s.cfg.settings.encoder = crate::config::Encoder::Qsv;
+                    match std::env::var("MCS_SELFTEST_ENCODER").as_deref() {
+                        Ok("qsv") => s.cfg.settings.encoder = crate::config::Encoder::Qsv,
+                        Ok("nvenc") => s.cfg.settings.encoder = crate::config::Encoder::Nvenc,
+                        _ => {}
                     }
                     let c = &s.cfg;
                     self.log(format!("lienzo {}x{} {} fps {:?} {} kbps · escenas {:?} · docks {:?} · destinos {:?}", c.settings.width, c.settings.height, c.settings.fps, c.settings.encoder, c.settings.video_bitrate, c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), c.casterlabs.all_docks().iter().map(|d| d.title.clone()).collect::<Vec<_>>(), c.destinations.iter().map(|d| d.url()).collect::<Vec<_>>()));
@@ -266,8 +268,10 @@ impl SelfTest {
                 self.log("grabación iniciada (codificador compartido)");
                 app.open_hotkeys_for_test();
                 app.demo_events_for_test();
-                let ok = app.switch_scene_named("Charlando - Sin cámara");
-                self.log(format!("cambio a «Charlando - Sin cámara»: {ok}"));
+                // MCS_SELFTEST_SCENE: escena a medir durante MCS_SELFTEST_HOLD (por defecto, una de charla)
+                let scene = std::env::var("MCS_SELFTEST_SCENE").unwrap_or_else(|_| "Charlando - Sin cámara".into());
+                let ok = app.switch_scene_named(&scene);
+                self.log(format!("cambio a «{scene}»: {ok}"));
                 self.step = 3;
             }
             3 if t > 23.0 => {
