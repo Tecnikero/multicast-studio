@@ -72,7 +72,7 @@ Módulo `src/diag.rs`, **apagado por defecto**.
 - **Encender y apagar sin reiniciar**: ventana «Registro» → «📈 Medir rendimiento» /
   «⏹ Detener medición». «📂 Mediciones» abre la carpeta.
 - **Al arrancar**: `MCS_DIAG=1`.
-- **Archivo**: `%APPDATA%\MultiCastStudio\logs\diagnostico\rendimiento AAAA-MM-DD HH-MM-SS.csv`,
+- **Archivo**: `%APPDATA%\MultiCastStudio\logs\diagnostico\rendimiento AAAA-MM-DD HH-MM-SS <modo>.csv`, donde `<modo>` es `legacy` (con `MCS_PERF_LEGACY=1`) u `optimizado`,
   una fila por etapa y segundo.
 - **Coste**: apagado, una lectura atómica por punto de medida. Encendido, `Instant::now()` y un
   mutex sin contención por muestra, más el hilo `diagnostico`, que cada segundo resume y escribe

@@ -216,7 +216,9 @@ fn start_in(d: PathBuf) -> Result<PathBuf, String> {
         return Ok(s.file.clone());
     }
     std::fs::create_dir_all(&d).map_err(|e| format!("No se pudo crear la carpeta del diagnóstico: {e}"))?;
-    let file = d.join(format!("rendimiento {}.csv", crate::output::timestamp()));
+    // el modo va en el nombre para distinguir las ejecuciones A/B sin abrir el archivo
+    let modo = if legacy() { "legacy" } else { "optimizado" };
+    let file = d.join(format!("rendimiento {} {modo}.csv", crate::output::timestamp()));
     let mut f = std::io::BufWriter::new(std::fs::File::create(&file).map_err(|e| format!("No se pudo crear {}: {e}", file.display()))?);
     let _ = writeln!(f, "hora,t_s,etapa,tipo,muestras,prom_ms,p95_ms,max_ms,bytes,descartados,cola_max,cpu_pct,ram_mb");
     for s in &SLOTS {
