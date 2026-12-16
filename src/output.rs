@@ -237,16 +237,19 @@ fn video_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
     let gop = (fps * s.keyframe_sec.max(1)).to_string();
     let br = format!("{}k", s.video_bitrate.max(300));
-    let buf = format!("{}k", s.video_bitrate.max(300) * 2);
+    // búfer de 1 s (como OBS): con 2 s el codificador podía pasarse más de la tasa en picos
+    let buf = format!("{}k", s.video_bitrate.max(300));
     let common = ["-b:v", &br, "-maxrate", &br, "-bufsize", &buf, "-g", &gop, "-keyint_min", &gop];
     let mut a: Vec<String> = match s.encoder {
-        Encoder::Nvenc => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr", "-forced-idr", "1"],
+        // relleno CBR: si un tramo gasta poco (escena quieta, tirón) el codificador no «ahorra»
+        // para gastarlo de golpe después; la tasa queda constante como piden las plataformas
+        Encoder::Nvenc => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr", "-cbr_padding", "1", "-forced-idr", "1"],
         Encoder::Qsv => {
             let lp = if QSV_LOW_POWER.load(std::sync::atomic::Ordering::Relaxed) { "1" } else { "0" };
             vec!["-c:v", "h264_qsv", "-preset", "veryfast", "-low_power", lp]
         }
-        Encoder::Amf => vec!["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr"],
-        Encoder::X264 => vec!["-c:v", "libx264", "-preset", &s.x264_preset, "-tune", "zerolatency", "-sc_threshold", "0"],
+        Encoder::Amf => vec!["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr", "-filler_data", "1"],
+        Encoder::X264 => vec!["-c:v", "libx264", "-preset", &s.x264_preset, "-tune", "zerolatency", "-sc_threshold", "0", "-x264-params", "nal-hrd=cbr:force-cfr=1"],
     }
     .into_iter()
     .map(String::from)
@@ -638,7 +641,12 @@ impl OutputManager {
                 let mut feeds = feeds;
                 let mut demux = crate::rtmp::TsDemux::default();
                 let started = Instant::now();
-                let (mut bytes, mut tick) = (0u64, Instant::now());
+                let mut tick = Instant::now();
+                // tasa real: bytes por tiempo DEL VÍDEO (no del reloj: tras un tirón el codificador
+                // entrega varios fotogramas de golpe y salían picos falsos), medida de fotograma
+                // clave a fotograma clave (el clave pesa mucho: por segundos sueltos la tasa oscila)
+                let mut gops: VecDeque<(usize, i64)> = VecDeque::new();
+                let (mut gop_bytes, mut gop_start) = (0usize, None::<i64>);
                 while let Ok(f) = rx.recv() {
                     if let Some(si) = stdin.as_mut()
                         && si.write_all(&f).is_err()
@@ -647,7 +655,18 @@ impl OutputManager {
                     }
                     if !feeds.is_empty() {
                         demux.push(&f, &mut |m| {
-                            bytes += m.len() as u64;
+                            if let crate::rtmp::Media::Video { dts, key: true, .. } = &m {
+                                if let Some(st) = gop_start
+                                    && *dts > st
+                                {
+                                    gops.push_back((gop_bytes, *dts - st));
+                                    if gops.len() > 2 {
+                                        gops.pop_front();
+                                    }
+                                }
+                                (gop_bytes, gop_start) = (0, Some(*dts));
+                            }
+                            gop_bytes += m.len();
                             let m = Arc::new(m);
                             for d in feeds.iter_mut() {
                                 d.offer(&m, &log);
@@ -659,7 +678,9 @@ impl OutputManager {
                         break; // no queda ningún destino
                     }
                     if native && tick.elapsed().as_secs_f32() >= 1.0 {
-                        let mut st = Stats { bitrate: Some(bytes as f32 * 8.0 / 1000.0 / tick.elapsed().as_secs_f32()), ..Default::default() };
+                        let (total, span) = gops.iter().fold((0usize, 0i64), |a, g| (a.0 + g.0, a.1 + g.1));
+                        let br = (span > 9000).then(|| total as f32 * 8.0 / 1000.0 / (span as f32 / 90000.0));
+                        let mut st = Stats { bitrate: br, ..Default::default() };
                         let t = started.elapsed().as_secs();
                         st.out_time = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
                         if let Some(e) = &enc {
@@ -667,7 +688,7 @@ impl OutputManager {
                             (st.frame, st.fps, st.speed, st.drop, st.dup) = (e.frame, e.fps, e.speed.clone(), e.drop, e.dup);
                         }
                         *stats.lock() = st;
-                        (bytes, tick) = (0, Instant::now());
+                        tick = Instant::now();
                     }
                 }
                 drop(stdin); // cierra la tubería -> FFmpeg termina limpio
@@ -1553,6 +1574,85 @@ mod backlog_tests {
             println!("{w}");
         }
         assert!(warns.iter().any(|w| w.contains("atrasada")), "no detectó el atraso");
+    }
+}
+
+#[cfg(test)]
+mod bitrate_tests {
+    use super::*;
+    use crate::config::{Destination, Platform};
+
+    /// Tasa mostrada con el vídeo al máximo y tirones de 400 ms: no debe dar picos falsos.
+    /// `cargo test bitrate_display -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bitrate_display_no_spikes() {
+        let dir = std::env::temp_dir().join("mcs_rtmp_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let bin = ffmpeg_path("");
+        let mut srv = super::tests::server(&bin, 19380, &dir.join("tasa.flv"));
+        let s = Settings { width: 1280, height: 720, fps: 30, video_bitrate: 3000, audio_bitrate: 160, keyframe_sec: 2, encoder: crate::config::Encoder::Nvenc, ..Default::default() };
+        let hub = Arc::new(OutputHub::default());
+        let mut om = OutputManager::new(hub.clone());
+        let mut d = Destination::new(Platform::Custom);
+        d.name = "Local".into();
+        d.server = "rtmp://127.0.0.1:19380/live".into();
+        d.key = "prueba".into();
+        d.enabled = true;
+        om.start(Kind::Stream, &s, &[d]).expect("start");
+        let (w, h) = (1280usize, 720usize);
+        let t0 = Instant::now();
+        let mut next = t0;
+        let mut x = 0x9E3779B97F4A7C15u64;
+        let mut seen = Vec::new();
+        let mut last_sample = Instant::now();
+        let mut ak = 0u64;
+        while t0.elapsed().as_secs_f32() < 20.0 {
+            let t = t0.elapsed().as_secs_f32();
+            if (t % 4.0) < 0.034 && t > 3.0 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                next = Instant::now();
+            }
+            // imagen en movimiento con grano (como un juego): el codificador va al límite
+            let mut f = vec![128u8; w * h * 3 / 2];
+            let sh = (t * 300.0) as usize;
+            for (i, b) in f[..w * h].iter_mut().enumerate() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let (px, py) = (i % w, i / w);
+                *b = ((((px + sh) / 16 + py / 16) % 2) as u8 * 120 + 40).wrapping_add((x >> 59) as u8 * 3);
+            }
+            hub.push(Arc::new(f));
+            // audio al reloj real
+            while (ak as f32) * 0.01 < t0.elapsed().as_secs_f32() {
+                hub.push_audio(Arc::new(vec![0u8; 480 * 8]));
+                ak += 1;
+            }
+            if last_sample.elapsed().as_millis() >= 500 {
+                if let Some(b) = om.session(Kind::Stream).and_then(|x| x.stats.lock().bitrate) {
+                    seen.push(b);
+                }
+                last_sample = Instant::now();
+            }
+            next += std::time::Duration::from_secs_f64(1.0 / 30.0);
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+        }
+        om.stop(Kind::Stream);
+        for _ in 0..50 {
+            om.poll_ended();
+            if om.sessions.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = srv.kill();
+        let max = seen.iter().cloned().fold(0.0, f32::max);
+        println!("tasa mostrada (kb/s): {:?}", seen.iter().map(|b| *b as i32).collect::<Vec<_>>());
+        println!("máximo {max:.0} (configurado 3000 + 160 de audio)");
+        assert!(max < 3160.0 * 1.1, "pico de {max:.0} kb/s");
     }
 }
 
