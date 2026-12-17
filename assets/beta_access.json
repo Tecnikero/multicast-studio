@@ -1,5 +1,5 @@
 {
-  "endpoint": "",
-  "license_pubkey": "",
+  "endpoint": "https://kfxffvjakkcjbwkpvxtr.supabase.co/functions/v1/multicast-beta-activate",
+  "license_pubkey": "f0ad2616807cedf3083ad5123339851e79ce789c6ae0bfb962fc5d159e156c7e",
   "request_info": "La beta es por invitación. Pide tu código a TecniStudio."
 }

@@ -18,13 +18,17 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9]{20}$')][string]$ProjectRef,
     [Parameter(Mandatory)][string]$NombreEsperado,
     [Parameter(Mandatory)][string]$ClavesDir,
-    [switch]$Ejecutar
+    [switch]$Ejecutar,
+    [switch]$OmitirMigracion   # la migración ya se aplicó
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
-$cli = if (Get-Command supabase -ErrorAction SilentlyContinue) { @('supabase') } else { @('npx', '--yes', 'supabase@2') }
-function Invoke-Cli([string[]]$argumentos) { & $cli[0] @($cli[1..($cli.Length)] + $argumentos | Where-Object { $_ }) }
+$cli = if (Get-Command supabase -ErrorAction SilentlyContinue) { @('supabase') } else { @('npx.cmd', '--yes', 'supabase@2') }
+function Invoke-Cli([string[]]$argumentos) {
+    $resto = if ($cli.Count -gt 1) { $cli[1..($cli.Count - 1)] } else { @() }
+    & $cli[0] @($resto + $argumentos)
+}
 
 # 0. el proyecto es el que el responsable dice que es (nombre exacto)
 if ($Ejecutar) {
@@ -63,7 +67,7 @@ if ($Ejecutar) {
 Write-Host "`n== Migración (prueba con ROLLBACK y luego aplicar)" -ForegroundColor Cyan
 Write-Host "   node tools/apply-migration.mjs --ref $ProjectRef --modo prueba"
 Write-Host "   node tools/apply-migration.mjs --ref $ProjectRef --modo aplicar"
-if ($Ejecutar) {
+if ($Ejecutar -and -not $OmitirMigracion) {
     node tools/apply-migration.mjs --ref $ProjectRef --modo prueba
     if ($LASTEXITCODE -ne 0) { throw 'La prueba de la migración falló: no se aplica nada.' }
     node tools/apply-migration.mjs --ref $ProjectRef --modo aplicar
