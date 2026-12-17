@@ -15,10 +15,10 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
+const ACCENT: Color32 = Color32::from_rgb(70, 110, 190);
 const LIVE: Color32 = Color32::from_rgb(255, 59, 78);
 const OK: Color32 = Color32::from_rgb(46, 204, 113);
-const MUTED: Color32 = Color32::from_rgb(139, 146, 165);
+const MUTED: Color32 = Color32::from_rgb(140, 140, 145);
 
 #[derive(Clone, Copy)]
 enum Handle {
@@ -467,7 +467,7 @@ impl App {
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(4.0);
-                if ui.add_enabled(!self.access.busy, egui::Button::new("📋 Pegar código")).clicked() {
+                if ui.add_enabled(!self.access.busy, egui::Button::new("Pegar código")).clicked() {
                     match clipboard_text() {
                         Some(t) => {
                             // admite el código con espacios, saltos de línea o texto alrededor
@@ -529,7 +529,7 @@ impl App {
                 // las actualizaciones (incluidas las de seguridad) no dependen de la activación
                 match &upd {
                     UpdState::Available(m) => {
-                        if ui.button(format!("⬇ Descargar la actualización {} (verificada)", m.version)).clicked() {
+                        if ui.button(format!("Descargar la actualización {} (verificada)", m.version)).clicked() {
                             upd_action = 1;
                         }
                     }
@@ -693,7 +693,7 @@ impl App {
         let failed = self.hotkeys.failed.lock().clone();
         let mut open = true;
         let mut clear = None;
-        egui::Window::new("⌨ Atajos de teclado").open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new("Atajos de teclado").open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(egui::RichText::new("Funcionan en todo Windows, también jugando. Pulsa un botón y luego la combinación (Esc cancela, Retroceso borra).").color(MUTED));
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -707,7 +707,7 @@ impl App {
                             idx.map(|i| crate::hotkeys::label(&keys[i])).unwrap_or_else(|| "Ninguno".into())
                         };
                         let busy = idx.is_some_and(|i| failed.contains(&i));
-                        let b = ui.add_sized([170.0, 20.0], egui::Button::new(if busy { format!("⚠ {text}") } else { text }));
+                        let b = ui.add_sized([170.0, 20.0], egui::Button::new(if busy { format!("{text}") } else { text }));
                         let b = if busy { b.on_hover_text("Otro programa ya usa esta combinación: elige otra") } else { b };
                         if b.clicked() {
                             self.hk_capture = Some(*action);
@@ -985,7 +985,7 @@ impl App {
             ui.add_space(14.0);
             let live = self.outputs.session(Kind::Stream);
             ui.label(egui::RichText::new(format!("BETA {}", crate::update::CURRENT)).size(10.0).color(Color32::from_rgb(245, 166, 35)))
-                .on_hover_text("Versión de prueba (beta cerrada). Si algo falla: «ℹ Acerca de» → Exportar diagnóstico.");
+                .on_hover_text("Versión de prueba (beta cerrada). Si algo falla: «Acerca de» → Exportar diagnóstico.");
             ui.add_space(8.0);
             badge(ui, if live.is_some() { "EN DIRECTO" } else { "OFFLINE" }, if live.is_some() { LIVE } else { Color32::from_gray(60) });
             if let Some(r) = self.outputs.session(Kind::Record) {
@@ -1012,32 +1012,32 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("ℹ Acerca de").on_hover_text("Versión, notas, actualizaciones y exportar diagnóstico").clicked() {
+                if ui.button("Acerca de").on_hover_text("Versión, notas, actualizaciones y exportar diagnóstico").clicked() {
                     self.open_about();
                 }
                 let upd = self.upd.lock().clone();
                 if !self.upd_hidden
                     && let UpdState::Available(m) | UpdState::Ready(m, _) = &upd
-                    && ui.button(egui::RichText::new(format!("⬆ {}", m.version)).color(OK)).on_hover_text("Hay una versión nueva").clicked()
+                    && ui.button(egui::RichText::new(format!("{}", m.version)).color(OK)).on_hover_text("Hay una versión nueva").clicked()
                 {
                     self.open_about();
                 }
-                if ui.button("⚙ Ajustes").clicked() {
+                if ui.button("Ajustes").clicked() {
                     let s = self.shared.lock().cfg.settings.clone();
                     self.dialog = Some(Dialog::Settings(Box::new(s)));
                 }
-                if ui.button("⌨ Atajos").on_hover_text("Atajos de teclado globales: funcionan aunque estés en el juego").clicked() {
+                if ui.button("Atajos").on_hover_text("Atajos de teclado globales: funcionan aunque estés en el juego").clicked() {
                     self.hk_open = !self.hk_open;
                     self.hk_capture = None;
                 }
-                if ui.button("🧩 Distribución").on_hover_text("Activa la edición: arrastra los paneles a donde quieras").clicked() {
+                if ui.button("Distribución").on_hover_text("Activa la edición: arrastra los paneles a donde quieras").clicked() {
                     self.layout_open = !self.layout_open;
                 }
-                if ui.button("📡 Destinos").clicked() {
+                if ui.button("Destinos").clicked() {
                     let d = self.shared.lock().cfg.destinations.clone();
                     self.dialog = Some(Dialog::Destinations(d));
                 }
-                if ui.button("📥 Importar de OBS").on_hover_text("Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio").clicked() {
+                if ui.button("Importar de OBS").on_hover_text("Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio").clicked() {
                     self.open_import();
                 }
             });
@@ -1051,9 +1051,9 @@ impl App {
             self.dock_tab = 0;
         }
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("☕ Casterlabs").strong().size(15.0));
+            ui.label(egui::RichText::new("Casterlabs").strong().size(15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("⚙").on_hover_text("Configurar docks").clicked() {
+                if ui.small_button("...").on_hover_text("Configurar docks").clicked() {
                     let c = self.shared.lock().cfg.casterlabs.clone();
                     self.dialog = Some(Dialog::Casterlabs(c));
                 }
@@ -1061,7 +1061,7 @@ impl App {
                     if ui.small_button("⟳").on_hover_text("Recargar este dock").clicked() {
                         self.docks.reload(&d.url);
                     }
-                    if ui.small_button("↗").on_hover_text("Abrir en el navegador").clicked() {
+                    if ui.small_button("Abrir").on_hover_text("Abrir en el navegador").clicked() {
                         open_url(&d.url);
                     }
                 }
@@ -1073,8 +1073,8 @@ impl App {
                 "Aquí aparecen integrados el chat y la actividad de Casterlabs (o cualquier página web).\n\n\
                  1. Abre Casterlabs Caffeinated en este PC e inicia sesión.\n\
                  2. En Caffeinated → Docks, copia la URL de cada dock.\n\
-                 3. Pulsa ⚙ y pégalas, o usa «📥 Importar de OBS» si ya los tenías en OBS.\n\n\
-                 Las alertas y widgets de Caffeinated se añaden a la escena como fuente 🌐 Navegador.",
+                 3. Pulsa y pégalas, o usa «Importar de OBS» si ya los tenías en OBS.\n\n\
+                 Las alertas y widgets de Caffeinated se añaden a la escena como fuente Navegador.",
             ).color(MUTED));
             ui.add_space(8.0);
             if ui.link("Descargar Casterlabs").clicked() {
@@ -1091,7 +1091,7 @@ impl App {
         });
         ui.add_space(2.0);
         let rect = ui.available_rect_before_wrap().shrink2(Vec2::new(0.0, 2.0));
-        ui.painter().rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(24, 24, 30));
+        ui.painter().rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(24, 24, 30));
         if let Some(e) = &self.docks.error {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(12.0), LIVE);
         }
@@ -1107,7 +1107,7 @@ impl App {
     fn preview(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         if self.shared.lock().cfg.settings.preview_fps == 0 {
-            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Vista previa desactivada (🧩 Distribución)").color(MUTED)));
+            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Vista previa desactivada (Distribución)").color(MUTED)));
             return;
         }
         let Some((tex, (w, h))) = self.preview_texture() else {
@@ -1388,7 +1388,7 @@ impl App {
                         self.toast("Debe quedar al menos una escena.", true);
                     }
                 }
-                if ui.button("✏").on_hover_text("Renombrar").clicked() {
+                if ui.button("Renombrar").on_hover_text("Renombrar").clicked() {
                     let s = self.shared.lock();
                     if let Some(sc) = s.cfg.active() {
                         let d = Dialog::RenameScene { id: sc.id, name: sc.name.clone(), is_new: false };
@@ -1446,7 +1446,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let mut text = format!("{} {}", it.kind.icon(), it.name);
                     if err.is_some() {
-                        text.push_str("  ⚠");
+                        text.push_str("  (!)");
                     } else if !ready {
                         text.push_str("  …");
                     }
@@ -1470,10 +1470,10 @@ impl App {
                             }
                         });
                     }
-                    if ui.small_button(if it.visible { "👁" } else { "◌" }).on_hover_text("Mostrar/ocultar").clicked() {
+                    if ui.small_button(if it.visible { "Ver" } else { "Oculto" }).on_hover_text("Mostrar/ocultar").clicked() {
                         toggle_vis = Some(it.id);
                     }
-                    if ui.small_button(if it.locked { "🔒" } else { "🔓" }).on_hover_text("Bloquear").clicked() {
+                    if ui.small_button(if it.locked { "Fijo" } else { "Libre" }).on_hover_text("Bloquear").clicked() {
                         toggle_lock = Some(it.id);
                     }
                 });
@@ -1499,7 +1499,7 @@ impl App {
                 {
                     self.remove_item(id);
                 }
-                if ui.add_enabled(sel.is_some(), egui::Button::new("⚙")).on_hover_text("Propiedades").clicked()
+                if ui.add_enabled(sel.is_some(), egui::Button::new("Propiedades")).on_hover_text("Propiedades").clicked()
                     && let Some(id) = sel
                 {
                     self.open_properties(id);
@@ -1745,7 +1745,7 @@ impl App {
                 if matches!(it.kind, SourceKind::Media { .. }) && self.mixer.input(it.id).is_some() {
                     rows.push(Row {
                         target: Some((it.id, true)),
-                        name: format!("🎞 {}", it.name),
+                        name: format!("{}", it.name),
                         fader: s.cfg.audio.media.get(&it.id).copied().unwrap_or_default(),
                         error: None,
                         level: [0.0; 2],
@@ -1755,7 +1755,7 @@ impl App {
             if self.mixer.input(BROWSER_AUDIO_ID).is_some() {
                 rows.push(Row {
                     target: Some((BROWSER_AUDIO_ID, true)),
-                    name: "🌐 Widgets".into(),
+                    name: "Widgets".into(),
                     fader: s.cfg.audio.media.get(&BROWSER_AUDIO_ID).copied().unwrap_or_default(),
                     error: None,
                     level: [0.0; 2],
@@ -1807,7 +1807,7 @@ impl App {
                         })
                         .inner;
                     if let Some(e) = &r.error {
-                        nr.on_hover_text(format!("⚠ {e}\n(⚙ → Guardar para reintentar)"));
+                        nr.on_hover_text(format!("{e}\n(→ Guardar para reintentar)"));
                     }
                     // medidor | dB | fader | mute | ⚙  (5 huecos entre widgets)
                     let rest = 50.0 + 96.0 + 26.0 + 26.0 + 5.0 * ui.spacing().item_spacing.x + 6.0;
@@ -1827,7 +1827,7 @@ impl App {
                     resp.on_hover_text("Doble clic: 0 dB");
                     let mute = ui.add_sized(
                         [26.0, 18.0],
-                        egui::Button::new(if f.muted { "🔇" } else { "🔊" }).fill(if f.muted { Color32::from_rgb(120, 30, 40) } else { Color32::from_gray(40) }),
+                        egui::Button::new(if f.muted { "OFF" } else { "ON" }).fill(if f.muted { Color32::from_rgb(120, 30, 40) } else { Color32::from_gray(40) }),
                     );
                     if mute.on_hover_text("Silenciar").clicked() {
                         f.muted = !f.muted;
@@ -1836,7 +1836,7 @@ impl App {
                         changes.push((r.target, f));
                     }
                     if let Some((id, false)) = r.target {
-                        if ui.add_sized([26.0, 18.0], egui::Button::new("⚙")).on_hover_text("Dispositivo y puerta de ruido").clicked() {
+                        if ui.add_sized([26.0, 18.0], egui::Button::new("...")).on_hover_text("Dispositivo y puerta de ruido").clicked() {
                             edit = Some(id);
                         }
                     } else {
@@ -1900,7 +1900,7 @@ impl App {
             Transition::Stinger => {
                 ui.horizontal(|ui| {
                     let name = std::path::Path::new(&set.stinger_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "(sin vídeo)".into());
-                    pick = ui.button("📂").on_hover_text("Elegir vídeo").clicked();
+                    pick = ui.button("...").on_hover_text("Elegir vídeo").clicked();
                     ui.add(egui::Label::new(egui::RichText::new(name).color(MUTED)).truncate());
                 });
                 ui.horizontal(|ui| {
@@ -2015,26 +2015,26 @@ impl App {
                         ui.label("¿Qué quieres añadir a la escena?");
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            if big_button(ui, "🖥  Pantalla / ventana").clicked() {
+                            if big_button(ui, " Pantalla / ventana").clicked() {
                                 next = Some(AddStep::Capture { targets: sources::list_targets(), filter: String::new() });
                             }
-                            if big_button(ui, "🖼  Imagen").clicked()
+                            if big_button(ui, " Imagen").clicked()
                                 && let Some(p) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_file()
                             {
                                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Imagen".into());
                                 add = Some((name, SourceKind::Image { path: p }));
                             }
-                            if big_button(ui, "⬛  Color sólido").clicked() {
+                            if big_button(ui, " Color sólido").clicked() {
                                 add = Some(("Color".into(), SourceKind::Color { rgba: [124, 92, 255, 255] }));
                             }
-                            if big_button(ui, "📷  Cámara").clicked() {
+                            if big_button(ui, " Cámara").clicked() {
                                 next = Some(AddStep::Camera { cams: sources::list_cameras(&ffmpeg), res: CAMERA_RES[0] });
                             }
-                            if big_button(ui, "🔤  Texto").clicked() {
+                            if big_button(ui, " Texto").clicked() {
                                 add = Some(("Texto".into(), SourceKind::Text(TextStyle::default())));
                                 open_props = true;
                             }
-                            if big_button(ui, "🎞  Vídeo / multimedia").clicked()
+                            if big_button(ui, " Vídeo / multimedia").clicked()
                                 && let Some(p) = rfd::FileDialog::new().add_filter("Vídeo y audio", &["mp4", "mkv", "mov", "webm", "avi", "flv", "m4v", "gif", "mp3", "wav"]).pick_file()
                             {
                                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Vídeo".into());
@@ -2042,12 +2042,12 @@ impl App {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            if big_button(ui, "🌐  Navegador / widget").on_hover_text("Alertas, chat, widgets de Casterlabs u overlays HTML").clicked() {
+                            if big_button(ui, " Navegador / widget").on_hover_text("Alertas, chat, widgets de Casterlabs u overlays HTML").clicked() {
                                 next = Some(AddStep::Browser { url: String::new(), size: BROWSER_SIZES[0].1 });
                             }
                         });
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Las alertas y widgets de Casterlabs: Caffeinated → Widgets → copia la URL y añádela como 🌐 Navegador.").color(MUTED).size(11.0));
+                        ui.label(egui::RichText::new("Las alertas y widgets de Casterlabs: Caffeinated → Widgets → copia la URL y añádela como Navegador.").color(MUTED).size(11.0));
                     }
                     AddStep::Browser { url, size } => {
                         ui.label("URL de la página o archivo HTML local:");
@@ -2101,7 +2101,7 @@ impl App {
                         });
                         ui.separator();
                         for c in cams.iter() {
-                            if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(format!("📷 {c}"))).clicked() {
+                            if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(format!("{c}"))).clicked() {
                                 add = Some((c.clone(), SourceKind::Camera { device: c.clone(), width: res.0, height: res.1 }));
                             }
                         }
@@ -2168,8 +2168,8 @@ impl App {
                                 ui.label("Capturar");
                                 ui.horizontal(|ui| {
                                     let current = match &*kind {
-                                        SourceKind::Window { title, process } => format!("🗔 {title}  [{process}]"),
-                                        SourceKind::Monitor { index, name } => format!("🖥 Pantalla {index} — {name}"),
+                                        SourceKind::Window { title, process } => format!("{title}  [{process}]"),
+                                        SourceKind::Monitor { index, name } => format!("Pantalla {index} — {name}"),
                                         _ => String::new(),
                                     };
                                     egui::ComboBox::from_id_salt("captarget").selected_text(current).width(330.0).height(360.0).show_ui(ui, |ui| {
@@ -2179,7 +2179,7 @@ impl App {
                                             }
                                         }
                                     });
-                                    if ui.button("🔄").on_hover_text("Actualizar la lista (abre el juego primero)").clicked() {
+                                    if ui.button("Actualizar").on_hover_text("Actualizar la lista (abre el juego primero)").clicked() {
                                         *targets = sources::list_targets();
                                     }
                                 });
@@ -2250,7 +2250,7 @@ impl App {
                                 ui.end_row();
                                 ui.label("");
                                 ui.horizontal(|ui| {
-                                    if ui.button("🔄 Recargar página").clicked() {
+                                    if ui.button("Recargar página").clicked() {
                                         self.sources.lock().reload_browser(id);
                                     }
                                     ui.label(egui::RichText::new("Su audio va al canal «Widgets» del mezclador.").size(11.0).color(MUTED));
@@ -2376,7 +2376,7 @@ impl App {
             Dialog::Destinations(work) => {
                 let mut save = false;
                 let live = self.outputs.is_active(Kind::Stream);
-                egui::Window::new("📡 Destinos de multistream").open(&mut open).collapsible(false).default_width(860.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Destinos de multistream").open(&mut open).collapsible(false).default_width(860.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(egui::RichText::new("Marca las plataformas en las que quieres emitir a la vez. La señal se codifica una sola vez y FFmpeg la envía a cada destino; si uno falla, los demás siguen. Las claves se guardan cifradas (DPAPI de Windows).").color(MUTED));
                     if live {
                         ui.colored_label(Color32::from_rgb(245, 166, 35), "Estás en directo: los cambios se aplican la próxima vez que inicies.");
@@ -2408,7 +2408,7 @@ impl App {
                                 ui.add(egui::TextEdit::singleline(&mut d.server).hint_text("rtmp(s)://…").desired_width(230.0));
                                 ui.add(egui::TextEdit::singleline(&mut d.key).password(true).hint_text("clave secreta").desired_width(200.0));
                                 ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(110.0));
-                                if ui.small_button("✖").on_hover_text(d.platform.help()).clicked() {
+                                if ui.small_button("?").on_hover_text(d.platform.help()).clicked() {
                                     remove = Some(i);
                                 }
                                 ui.end_row();
@@ -2447,7 +2447,7 @@ impl App {
                 let busy = !self.outputs.sessions.is_empty();
                 let encoders = self.encoders.clone();
                 let mut recheck = false;
-                egui::Window::new("⚙ Ajustes").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Ajustes").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     if busy {
                         ui.colored_label(Color32::from_rgb(245, 166, 35), "Hay una salida activa: detenla para cambiar resolución o FPS.");
                     }
@@ -2544,7 +2544,7 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("");
-                        ui.label(egui::RichText::new(if encoders.0 { format!("FFmpeg: {}", crate::output::ffmpeg_path(&s.ffmpeg_path)) } else { "⚠ FFmpeg no encontrado".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
+                        ui.label(egui::RichText::new(if encoders.0 { format!("FFmpeg: {}", crate::output::ffmpeg_path(&s.ffmpeg_path)) } else { "FFmpeg no encontrado".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
                         ui.end_row();
                     });
                     ui.add_space(8.0);
@@ -2571,7 +2571,7 @@ impl App {
             }
             Dialog::Casterlabs(c) => {
                 let mut save = false;
-                egui::Window::new("☕ Casterlabs").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Casterlabs").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(egui::RichText::new("Copia cada URL desde Casterlabs Caffeinated → Docks y pégala aquí. Caffeinated debe estar abierto en este PC.").color(MUTED));
                     ui.add_space(6.0);
                     egui::Grid::new("cl").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -2592,7 +2592,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(110.0).hint_text("Título"));
                             ui.add(egui::TextEdit::singleline(&mut d.url).desired_width(300.0).hint_text("https://…"));
-                            if ui.small_button("🗑").clicked() {
+                            if ui.small_button("Borrar").clicked() {
                                 del = Some(i);
                             }
                         });
@@ -2630,7 +2630,7 @@ impl App {
                     st.analyzed = Some((st.coll, st.prof));
                     st.result = Some(crate::obsimport::import(&st.inst, st.coll, (!st.inst.profiles.is_empty()).then_some(st.prof)));
                 }
-                egui::Window::new("📥 Importar de OBS Studio").open(&mut open).collapsible(false).default_width(600.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Importar de OBS Studio").open(&mut open).collapsible(false).default_width(600.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     if st.inst.collections.is_empty() {
                         ui.label("No se encontró OBS Studio en este PC. Puedes elegir una colección exportada (OBS → Colección de escenas → Exportar).");
                     }
@@ -2770,7 +2770,7 @@ impl App {
                 let busy = !self.outputs.sessions.is_empty();
                 let mut gen_pkg = false;
                 let mut action: Option<u8> = None;
-                egui::Window::new("ℹ Acerca de MultiCast Studio").open(&mut open).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Acerca de MultiCast Studio").open(&mut open).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("MultiCast Studio {}", crate::update::CURRENT)).size(16.0).strong());
                         ui.label(egui::RichText::new("BETA CERRADA").color(Color32::from_rgb(245, 166, 35)).strong());
@@ -2822,7 +2822,7 @@ impl App {
                         }
                         match &upd {
                             UpdState::Available(_) => {
-                                if ui.add_enabled(!busy, egui::Button::new("⬇ Descargar")).on_disabled_hover_text("Detén la emisión y la grabación primero").clicked() {
+                                if ui.add_enabled(!busy, egui::Button::new("Descargar")).on_disabled_hover_text("Detén la emisión y la grabación primero").clicked() {
                                     action = Some(1);
                                 }
                                 if ui.button("Más tarde").clicked() {
@@ -2866,10 +2866,10 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(info.is_some(), egui::Button::new("📦 Generar paquete de diagnóstico")).clicked() {
+                        if ui.add_enabled(info.is_some(), egui::Button::new("Generar paquete de diagnóstico")).clicked() {
                             gen_pkg = true;
                         }
-                        if ui.button("📂 Carpeta de registros").clicked() {
+                        if ui.button("Carpeta de registros").clicked() {
                             let _ = std::process::Command::new("explorer").arg(crate::output::log_dir()).spawn();
                         }
                     });
@@ -2914,18 +2914,18 @@ impl App {
                 let lines: Vec<_> = self.outputs.log.lock().iter().cloned().collect();
                 egui::Window::new("Registro").open(&mut open).default_size([820.0, 440.0]).show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("📂 Abrir carpeta de registros").on_hover_text("Cada día se guarda en un archivo (se conservan 10 días): útil si la app se cierra o la emisión se corta").clicked() {
+                        if ui.button("Abrir carpeta de registros").on_hover_text("Cada día se guarda en un archivo (se conservan 10 días): útil si la app se cierra o la emisión se corta").clicked() {
                             let dir = crate::output::log_dir();
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                         }
-                        if ui.button("📋 Copiar todo").clicked() {
+                        if ui.button("Copiar todo").clicked() {
                             ui.ctx().copy_text(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
                         }
                         ui.separator();
                         match crate::diag::file() {
                             None => {
-                                if ui.button("📈 Medir rendimiento").on_hover_text("Guarda cada segundo, en un CSV, cuánto tarda cada etapa (captura, compositor, GPU, FFmpeg, red) y la CPU de cada hilo. Úsalo mientras juegas y emites; luego detenlo.").clicked() {
+                                if ui.button("Medir rendimiento").on_hover_text("Guarda cada segundo, en un CSV, cuánto tarda cada etapa (captura, compositor, GPU, FFmpeg, red) y la CPU de cada hilo. Úsalo mientras juegas y emites; luego detenlo.").clicked() {
                                     match crate::diag::start() {
                                         Ok(f) => crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Info, &format!("midiendo rendimiento en {}", f.display())),
                                         Err(e) => crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Error, &e),
@@ -2934,13 +2934,13 @@ impl App {
                             }
                             Some(f) => {
                                 ui.label(egui::RichText::new("● midiendo").color(egui::Color32::from_rgb(230, 80, 80)));
-                                if ui.button("⏹ Detener medición").clicked() {
+                                if ui.button("Detener medición").clicked() {
                                     crate::diag::stop();
                                     crate::output::push_line(&self.outputs.log, "DIAGNÓSTICO", crate::output::Level::Info, &format!("medición guardada en {}", f.display()));
                                 }
                             }
                         }
-                        if ui.button("📂 Mediciones").on_hover_text("Abre la carpeta de los CSV de rendimiento").clicked() {
+                        if ui.button("Mediciones").on_hover_text("Abre la carpeta de los CSV de rendimiento").clicked() {
                             let dir = crate::diag::dir();
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = std::process::Command::new("explorer").arg(&dir).spawn();
@@ -2999,8 +2999,8 @@ impl App {
                     inner.min.y += 26.0;
                     let dragging = this.drag_dock == Some(d.id);
                     let p = ui.painter();
-                    p.rect_filled(bar, CornerRadius::same(4), if dragging { ACCENT } else { Color32::from_rgb(52, 46, 92) });
-                    p.rect_stroke(sub, CornerRadius::same(4), Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+                    p.rect_filled(bar, CornerRadius::same(2), if dragging { ACCENT } else { Color32::from_rgb(52, 46, 92) });
+                    p.rect_stroke(sub, CornerRadius::same(2), Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
                     p.text(bar.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("⠿  {}", d.id.label()), egui::FontId::proportional(13.0), Color32::WHITE);
                     let close = Rect::from_center_size(Pos2::new(bar.max.x - 14.0, bar.center().y), Vec2::splat(20.0));
                     let cr = ui.interact(close, ui.scope_id().with(("hide", d.id)), Sense::click());
@@ -3123,11 +3123,11 @@ impl App {
         }
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dock_drag")));
         if let Some((_, _, r)) = target {
-            p.rect_filled(r, CornerRadius::same(6), Color32::from_rgba_unmultiplied(124, 92, 255, 70));
-            p.rect_stroke(r, CornerRadius::same(6), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+            p.rect_filled(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(124, 92, 255, 70));
+            p.rect_stroke(r, CornerRadius::same(2), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
         }
         let label = Rect::from_min_size(pos + Vec2::new(12.0, 12.0), Vec2::new(160.0, 26.0));
-        p.rect_filled(label, CornerRadius::same(4), ACCENT);
+        p.rect_filled(label, CornerRadius::same(2), ACCENT);
         p.text(label.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("⠿  {}", id.label()), egui::FontId::proportional(13.0), Color32::WHITE);
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         if !ctx.input(|i| i.pointer.any_down()) {
@@ -3156,7 +3156,7 @@ impl App {
         ui.horizontal(|ui| {
             dock_title(ui, "CHAT");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("⚙").on_hover_text("Canales").clicked() {
+                if ui.small_button("Canales").on_hover_text("Canales").clicked() {
                     self.chat_edit = !self.chat_edit;
                 }
             });
@@ -3195,7 +3195,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let [r, g, b] = m.platform.color();
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(r, g, b));
+                    ui.painter().rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(r, g, b));
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, m.platform.tag(), egui::FontId::proportional(10.0), Color32::BLACK);
                     let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
                     ui.label(egui::RichText::new(&m.user).strong().color(col));
@@ -3211,7 +3211,7 @@ impl App {
         ui.horizontal(|ui| {
             dock_title(ui, "EVENTOS");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("🗑").on_hover_text("Vaciar la lista").clicked() {
+                if ui.small_button("Vaciar").on_hover_text("Vaciar la lista").clicked() {
                     self.ev_demo.clear();
                     if let Some(c) = &self.chat {
                         c.state.lock().events.clear();
@@ -3225,7 +3225,7 @@ impl App {
                     };
                     self.ev_demo.extend([
                         mk(CP::Kick, EventKind::Follow, "PepeGamer", "te sigue", ""),
-                        mk(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses", "¡seis meses ya! 🎉"),
+                        mk(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses", "¡seis meses ya! "),
                         mk(CP::Kick, EventKind::Gift, "ElRico", "regaló 5 suscripciones", ""),
                         mk(CP::Twitch, EventKind::Raid, "StreamerAmigo", "te raidea con 48 espectadores", ""),
                         mk(CP::Twitch, EventKind::Bits, "Leo", "envió 500 bits", "toma pa'l café"),
@@ -3243,7 +3243,7 @@ impl App {
                 let col = if on { Color32::from_rgb(r, g, b) } else { Color32::from_gray(90) };
                 let btn = egui::Button::new(egui::RichText::new(k.icon()).color(col).size(13.0))
                     .fill(if on { Color32::from_rgba_unmultiplied(r, g, b, 28) } else { Color32::TRANSPARENT })
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(2))
                     .min_size(Vec2::new(24.0, 20.0));
                 if ui.add(btn).on_hover_text(format!("{} ({})", k.label(), if on { "visibles: clic para ocultar" } else { "ocultos: clic para mostrar" })).clicked() {
                     if on {
@@ -3262,10 +3262,10 @@ impl App {
         if list.is_empty() {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("🔔").size(26.0).color(Color32::from_gray(80)));
+                ui.label(egui::RichText::new("Sin eventos").size(13.0).color(Color32::from_gray(80)));
                 ui.label(egui::RichText::new("Aquí aparecerán seguidores, suscripciones, regalos, raids y bits de Kick y Twitch.").color(MUTED).size(11.5));
                 if self.chat.is_none() {
-                    ui.label(egui::RichText::new("Pon tu canal en el panel Chat (⚙) para recibirlos.").color(MUTED).size(11.5));
+                    ui.label(egui::RichText::new("Pon tu canal en el panel Chat () para recibirlos.").color(MUTED).size(11.5));
                 }
             });
             return;
@@ -3284,7 +3284,7 @@ impl App {
                 let resp = egui::Frame::NONE
                     .fill(fill)
                     .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, (50.0 + 150.0 * glow) as u8)))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(2))
                     .inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 6 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3300,7 +3300,7 @@ impl App {
                                     ui.label(egui::RichText::new(&e.user).strong().size(13.5).color(Color32::WHITE));
                                     let [pr, pg, pb] = e.platform.color();
                                     let (br, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                    ui.painter().rect_filled(br, CornerRadius::same(3), Color32::from_rgb(pr, pg, pb));
+                                    ui.painter().rect_filled(br, CornerRadius::same(2), Color32::from_rgb(pr, pg, pb));
                                     ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, e.platform.tag(), egui::FontId::proportional(9.5), Color32::BLACK);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(egui::RichText::new(&e.time).size(10.5).color(MUTED));
@@ -3348,7 +3348,7 @@ impl App {
         let mut restore = None;
         let mut done = false;
         let mut s = self.shared.lock();
-        egui::Window::new("🧩 Editando la distribución").open(&mut open).collapsible(true).resizable(false).default_width(380.0).default_pos([ctx.content_rect().center().x - 190.0, 52.0]).movable(true).show(ctx, |ui| {
+        egui::Window::new("Editando la distribución").open(&mut open).collapsible(true).resizable(false).default_width(380.0).default_pos([ctx.content_rect().center().x - 190.0, 52.0]).movable(true).show(ctx, |ui| {
             ui.label(egui::RichText::new("Arrastra cada panel por su barra y suéltalo donde quieras: junto a otro panel o en el borde izquierdo, derecho o inferior de la ventana. Los divisores cambian el tamaño.").color(MUTED));
             ui.add_space(4.0);
             let l = &mut s.cfg.layout;
@@ -3357,7 +3357,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Ocultos:");
                     for id in hidden {
-                        if ui.button(format!("➕ {}", id.label())).on_hover_text("Mostrar abajo").clicked() {
+                        if ui.button(format!("{}", id.label())).on_hover_text("Mostrar abajo").clicked() {
                             restore = Some(id);
                         }
                     }
@@ -3392,7 +3392,7 @@ impl App {
             });
             ui.label(egui::RichText::new("La vista previa no afecta a la emisión; bajarla ahorra GPU.").color(MUTED).size(11.0));
             ui.add_space(4.0);
-            if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new("✔ Listo").strong()).fill(ACCENT)).clicked() {
+            if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new("Listo").strong()).fill(ACCENT)).clicked() {
                 done = true;
             }
         });
@@ -3741,7 +3741,7 @@ fn section(ui: &mut egui::Ui, t: &str) {
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) {
-    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
         ui.label(egui::RichText::new(text).size(11.0).strong().color(Color32::WHITE));
     });
 }
@@ -3778,13 +3778,32 @@ fn fonts(ctx: &egui::Context) {
 
 fn style(ctx: &egui::Context) {
     fonts(ctx);
+    // estilo sobrio: grises neutros, bordes finos, esquinas casi rectas, un solo color de acento
     let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(28, 31, 39);
-    v.window_fill = Color32::from_rgb(28, 31, 39);
-    v.extreme_bg_color = Color32::from_rgb(20, 22, 28);
-    v.selection.bg_fill = Color32::from_rgb(70, 52, 150);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 48, 64);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 39, 51);
+    let r = CornerRadius::same(2);
+    v.panel_fill = Color32::from_rgb(22, 22, 24);
+    v.window_fill = Color32::from_rgb(26, 26, 28);
+    v.extreme_bg_color = Color32::from_rgb(14, 14, 16);
+    v.faint_bg_color = Color32::from_rgb(28, 28, 31);
+    v.window_corner_radius = r;
+    v.menu_corner_radius = r;
+    v.window_stroke = egui::Stroke::new(1.0, Color32::from_rgb(48, 48, 52));
+    v.selection.bg_fill = Color32::from_rgb(45, 70, 120);
+    v.selection.stroke = egui::Stroke::new(1.0, Color32::from_rgb(150, 175, 220));
+    v.hyperlink_color = Color32::from_rgb(120, 155, 215);
+    for (w, bg, line) in [
+        (&mut v.widgets.noninteractive, Color32::from_rgb(22, 22, 24), Color32::from_rgb(44, 44, 48)),
+        (&mut v.widgets.inactive, Color32::from_rgb(34, 34, 37), Color32::from_rgb(54, 54, 58)),
+        (&mut v.widgets.hovered, Color32::from_rgb(42, 42, 46), Color32::from_rgb(80, 80, 86)),
+        (&mut v.widgets.active, Color32::from_rgb(50, 50, 55), Color32::from_rgb(110, 110, 118)),
+        (&mut v.widgets.open, Color32::from_rgb(38, 38, 42), Color32::from_rgb(70, 70, 76)),
+    ] {
+        w.corner_radius = r;
+        w.weak_bg_fill = bg;
+        w.bg_fill = bg;
+        w.bg_stroke = egui::Stroke::new(1.0, line);
+        w.expansion = 0.0;
+    }
     // nada de sombras ni animaciones: menos trabajo para dibujar la interfaz
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;

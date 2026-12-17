@@ -71,13 +71,13 @@ impl EventKind {
     }
     pub fn icon(self) -> &'static str {
         match self {
-            EventKind::Follow => "❤",
-            EventKind::Sub => "★",
-            EventKind::Gift => "🎁",
-            EventKind::Raid => "🚀",
-            EventKind::Bits => "💎",
-            EventKind::Reward => "🏆",
-            EventKind::Other => "🔔",
+            EventKind::Follow => "F",
+            EventKind::Sub => "S",
+            EventKind::Gift => "G",
+            EventKind::Raid => "R",
+            EventKind::Bits => "B",
+            EventKind::Reward => "P",
+            EventKind::Other => "·",
         }
     }
     pub fn color(self) -> [u8; 3] {

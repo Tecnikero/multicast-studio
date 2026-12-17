@@ -149,14 +149,14 @@ impl Default for AudioConfig {
 impl SourceKind {
     pub fn icon(&self) -> &'static str {
         match self {
-            SourceKind::Monitor { .. } => "🖥",
-            SourceKind::Window { .. } => "🗔",
-            SourceKind::Image { .. } => "🖼",
-            SourceKind::Color { .. } => "⬛",
-            SourceKind::Camera { .. } => "📷",
-            SourceKind::Text(_) => "🔤",
-            SourceKind::Media { .. } => "🎞",
-            SourceKind::Browser { .. } => "🌐",
+            SourceKind::Monitor { .. } => "[PAN]",
+            SourceKind::Window { .. } => "[VEN]",
+            SourceKind::Image { .. } => "[IMG]",
+            SourceKind::Color { .. } => "[COL]",
+            SourceKind::Camera { .. } => "[CAM]",
+            SourceKind::Text(_) => "[TXT]",
+            SourceKind::Media { .. } => "[VID]",
+            SourceKind::Browser { .. } => "[WEB]",
         }
     }
     /// ¿Necesita un hilo de captura / carga?
@@ -407,7 +407,7 @@ pub struct DockCfg {
 impl CasterlabsConfig {
     /// Todos los docks con URL, en orden de pestañas.
     pub fn all_docks(&self) -> Vec<DockCfg> {
-        let mut v: Vec<DockCfg> = [("💬 Chat", &self.chat_url), ("⚡ Actividad", &self.activity_url), ("👥 Espectadores", &self.viewers_url)]
+        let mut v: Vec<DockCfg> = [("Chat", &self.chat_url), ("Actividad", &self.activity_url), ("Espectadores", &self.viewers_url)]
             .into_iter()
             .filter(|(_, u)| !u.trim().is_empty())
             .map(|(t, u)| DockCfg { title: t.into(), url: u.trim().into() })

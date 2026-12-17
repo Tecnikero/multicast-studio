@@ -153,7 +153,7 @@ pub fn list_targets() -> Vec<CaptureTarget> {
             let name = m.name().unwrap_or_else(|_| format!("Pantalla {idx}"));
             let size = format!("{}×{}", m.width().unwrap_or(0), m.height().unwrap_or(0));
             out.push(CaptureTarget {
-                label: format!("🖥 Pantalla {idx} — {name} ({size})"),
+                label: format!("Pantalla {idx} — {name} ({size})"),
                 kind: SourceKind::Monitor { index: idx, name },
             });
         }
@@ -166,7 +166,7 @@ pub fn list_targets() -> Vec<CaptureTarget> {
             }
             let process = w.process_name().unwrap_or_default();
             out.push(CaptureTarget {
-                label: format!("🗔 {title}  [{process}]"),
+                label: format!("{title}  [{process}]"),
                 kind: SourceKind::Window { title, process },
             });
         }
