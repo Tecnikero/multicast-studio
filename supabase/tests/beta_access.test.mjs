@@ -2,11 +2,11 @@
 // Sin red, sin Supabase, sin credenciales. `cd supabase/tests && npm install && npm test`
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { generateKeyPairSync, verify, createPublicKey, randomBytes } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
-import { ed25519Signer, handleActivate, handleAdmin, sha256Hex } from "../functions/_shared/multicast_beta.ts";
+import { ed25519Signer, handleActivate, handleAdmin, sha256Hex, projectKeys, keyHeaders, restRpc } from "../functions/_shared/multicast_beta.ts";
 
 const here = new URL(".", import.meta.url);
 let db, deps, adminDeps, pubHex, keyObj;
@@ -82,7 +82,9 @@ test("1·6·10 código válido: primera activación con autorización firmada", 
   assert.equal(p.install, await sha256Hex(`mcs-install-v1:${install}`));
   // fixture para la prueba cruzada del cliente Rust
   mkdirSync(new URL("fixtures/", here), { recursive: true });
-  writeFileSync(new URL("fixtures/license_from_edge.json", here), JSON.stringify({ pubkey: pubHex, installation_id: install, license: r.license }, null, 2));
+  // (solo si falta: así no cambia en cada ejecución; bórralo para regenerarlo)
+  const fx = new URL("fixtures/license_from_edge.json", here);
+  if (!existsSync(fx)) writeFileSync(fx, JSON.stringify({ pubkey: pubHex, installation_id: install, license: r.license }, null, 2));
 });
 
 test("2 código inválido y 11·12 entradas manipuladas", async () => {
@@ -230,4 +232,21 @@ test("la API pública (anon/authenticated) no puede tocar tablas ni funciones", 
   const rls = (await db.query("select relname, relrowsecurity from pg_class where relname like 'multicast_beta_%' and relkind = 'r'")).rows;
   assert.equal(rls.length, 4);
   assert.ok(rls.every((r) => r.relrowsecurity));
+});
+
+test("claves del proyecto: nuevas sb_… y heredadas", async () => {
+  const env = { SUPABASE_SECRET_KEYS: '{"default":"sb_secret_X"}', SUPABASE_PUBLISHABLE_KEYS: '{"default":"sb_publishable_Y"}', SUPABASE_SERVICE_ROLE_KEY: "eyJold" };
+  assert.deepEqual(projectKeys((k) => env[k]), { secret: "sb_secret_X", publishable: "sb_publishable_Y" });
+  assert.deepEqual(projectKeys((k) => ({ SUPABASE_SERVICE_ROLE_KEY: "eyJa", SUPABASE_ANON_KEY: "eyJb" })[k]), { secret: "eyJa", publishable: "eyJb" });
+  assert.equal(projectKeys((k) => ({ SUPABASE_SECRET_KEYS: "no-json", SUPABASE_SERVICE_ROLE_KEY: "eyJc" })[k]).secret, "eyJc");
+  assert.deepEqual(keyHeaders("sb_secret_X"), { apikey: "sb_secret_X" }, "las claves nuevas no van como Bearer");
+  assert.ok(keyHeaders("eyJabc").Authorization);
+  // restRpc envía la cabecera correcta y nunca la clave en la URL
+  const seen = [];
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (u, init) => { seen.push({ u, h: init.headers }); return new Response("{}", { status: 200 }); };
+  try { await restRpc("https://x.invalid", "sb_secret_X")("multicast_beta_is_admin", { p_user: "u" }); } finally { globalThis.fetch = orig; }
+  assert.equal(seen[0].u, "https://x.invalid/rest/v1/rpc/multicast_beta_is_admin");
+  assert.equal(seen[0].h.apikey, "sb_secret_X");
+  assert.equal(seen[0].h.Authorization, undefined);
 });

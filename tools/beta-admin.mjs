@@ -4,7 +4,7 @@
 // Auth que esté en public.multicast_beta_admins. NO usa ni necesita la clave service_role.
 //
 //   set MCS_SUPABASE_URL=https://<ref>.supabase.co
-//   set MCS_SUPABASE_ANON_KEY=<clave anon/publishable del proyecto>   (pública)
+//   set MCS_SUPABASE_PUBLISHABLE_KEY=<clave sb_publishable_… del proyecto>   (pública)
 //   set MCS_ADMIN_EMAIL=<correo del administrador>
 //   node tools/beta-admin.mjs create --label "Tester 1" --max 1 --expires 2027-03-31 --count 1
 //   node tools/beta-admin.mjs list
@@ -17,9 +17,9 @@
 import readline from "node:readline";
 
 const url = process.env.MCS_SUPABASE_URL?.replace(/\/$/, "");
-const anon = process.env.MCS_SUPABASE_ANON_KEY;
+const anon = process.env.MCS_SUPABASE_PUBLISHABLE_KEY ?? process.env.MCS_SUPABASE_ANON_KEY;
 if (!url || !anon || !url.startsWith("https://")) {
-  console.error("Faltan MCS_SUPABASE_URL (https) o MCS_SUPABASE_ANON_KEY.");
+  console.error("Faltan MCS_SUPABASE_URL (https) o MCS_SUPABASE_PUBLISHABLE_KEY.");
   process.exit(2);
 }
 

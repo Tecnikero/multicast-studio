@@ -1,10 +1,18 @@
-# Fragmento de configuración de Supabase CLI para las funciones de la beta de MultiCast Studio.
-# Si se despliega en un proyecto existente, copiar estas secciones a su config.toml.
+# Supabase CLI: proyecto EXCLUSIVO de MultiCast Studio (no TecniLauncher).
+# project_id es solo el nombre local de la CLI; el proyecto remoto se elige con `supabase link`.
+project_id = "multicast-studio"
+
+[auth]
+# Nadie puede registrarse: el único usuario es el administrador, creado a mano en el panel.
+enable_signup = false
+enable_anonymous_sign_ins = false
 
 [functions.multicast-beta-activate]
 # pública: el cliente no envía ninguna clave de Supabase
 verify_jwt = false
 
 [functions.multicast-beta-admin]
-# exige el JWT de un usuario de Supabase Auth (y además debe estar en multicast_beta_admins)
-verify_jwt = true
+# El JWT del usuario se valida en el código (GET /auth/v1/user) y además debe estar en
+# multicast_beta_admins. La comprobación de la pasarela (verify_jwt) solo entiende las claves
+# heredadas, así que se desactiva como recomienda Supabase para las claves nuevas.
+verify_jwt = false

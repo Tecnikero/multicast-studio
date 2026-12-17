@@ -68,12 +68,35 @@ export async function ed25519Signer(seedHex: string, pubHex: string): Promise<Si
   };
 }
 
-/** Llamada a una función SQL por PostgREST con la clave service_role (solo en el servidor). */
+/** Claves del proyecto que Supabase inyecta en las funciones. Prefiere las nuevas
+ *  (`SUPABASE_SECRET_KEYS` / `SUPABASE_PUBLISHABLE_KEYS`, JSON por nombre) y recurre a las
+ *  heredadas (`SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_ANON_KEY`) si el proyecto aún las tiene. */
+export function projectKeys(get: (k: string) => string | undefined, name = "default") {
+  const pick = (json: string | undefined, legacy: string | undefined) => {
+    try {
+      const v = json ? JSON.parse(json)?.[name] : undefined;
+      if (typeof v === "string" && v) return v;
+    } catch { /* formato inesperado: usar la heredada */ }
+    return legacy ?? "";
+  };
+  return {
+    secret: pick(get("SUPABASE_SECRET_KEYS"), get("SUPABASE_SERVICE_ROLE_KEY")),
+    publishable: pick(get("SUPABASE_PUBLISHABLE_KEYS"), get("SUPABASE_ANON_KEY")),
+  };
+}
+
+/** Cabeceras de una clave de proyecto: las nuevas (`sb_…`) no son JWT y solo van en `apikey`;
+ *  enviarlas también como `Authorization: Bearer` hace que la pasarela responda «Invalid JWT». */
+export function keyHeaders(key: string): Record<string, string> {
+  return key.startsWith("eyJ") ? { apikey: key, Authorization: `Bearer ${key}` } : { apikey: key };
+}
+
+/** Llamada a una función SQL por PostgREST con la clave secreta (solo en el servidor). */
 export function restRpc(url: string, serviceKey: string): Rpc {
   return async (fn, args) => {
     const r = await fetch(`${url}/rest/v1/rpc/${fn}`, {
       method: "POST",
-      headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, "Content-Type": "application/json" },
+      headers: { ...keyHeaders(serviceKey), "Content-Type": "application/json" },
       body: JSON.stringify(args),
     });
     if (!r.ok) throw new Error(`rpc ${fn}: HTTP ${r.status}`);

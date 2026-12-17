@@ -2,7 +2,14 @@
   "name": "multicast-beta-tests",
   "private": true,
   "type": "module",
-  "description": "Pruebas aisladas del sistema de invitaciones (Postgres embebido PGlite, sin Supabase real)",
-  "scripts": { "test": "node --test" },
-  "devDependencies": { "@electric-sql/pglite": "^0.3.0" }
+  "description": "Pruebas aisladas del sistema de invitaciones (PGlite y PostgreSQL 17 real desechable, sin Supabase)",
+  "scripts": {
+    "test": "node --test",
+    "test:pg": "node --test pg_real.test.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.0",
+    "embedded-postgres": "17.12.0-beta.19",
+    "pg": "^8.23.1"
+  }
 }

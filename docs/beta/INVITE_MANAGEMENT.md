@@ -7,7 +7,7 @@ Requisitos:
 
 ```powershell
 $env:MCS_SUPABASE_URL = "https://<ref>.supabase.co"
-$env:MCS_SUPABASE_ANON_KEY = "<clave anon/publishable>"   # pública: no da acceso a las tablas
+$env:MCS_SUPABASE_PUBLISHABLE_KEY = "<sb_publishable_…>"   # pública: no da acceso a las tablas
 $env:MCS_ADMIN_EMAIL = "<tu correo de administrador>"
 ```
 
@@ -77,6 +77,6 @@ select public.multicast_beta_set_max('<invite_id>', 3);
 ## Pruebas (sin tocar invitaciones reales)
 
 ```powershell
-cd supabase/tests; npm install; npm test     # migración + funciones en Postgres embebido
+cd supabase/tests; npm install; npm test     # migración + funciones: Postgres embebido y PostgreSQL 17 real
 node supabase/tests/e2e_server.mjs "$env:TEMP\e2e.json"   # servidor local para probar la app
 ```

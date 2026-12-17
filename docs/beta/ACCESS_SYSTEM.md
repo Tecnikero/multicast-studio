@@ -138,7 +138,7 @@ costa de exigir conexión más a menudo.
 ## Administración
 
 Ver INVITE_MANAGEMENT.md.
-- `multicast-beta-admin` exige un **JWT de Supabase Auth** (verify_jwt) y que el usuario esté
+- `multicast-beta-admin` exige un **JWT de Supabase Auth**, validado en el código contra Auth, y que el usuario esté
   en `multicast_beta_admins`; nunca usa ni expone `service_role` en el cliente.
 - Alternativa sin herramientas: el editor SQL del panel de Supabase, que ya exige iniciar sesión
   como dueño del proyecto.
@@ -146,41 +146,12 @@ Ver INVITE_MANAGEMENT.md.
 No existe un panel administrativo de TecniStudio. En el proyecto Supabase disponible
 (TecniLauncher) no hay tablas de administración reutilizables.
 
-## Configuración de Supabase y despliegue (requiere tu autorización)
+## Configuración de Supabase y despliegue
 
-**Decisión pendiente**: proyecto. La cuenta tiene un único proyecto, **TecniLauncher**
-(producción de otro producto, con usuarios reales). Opciones:
-1. **Proyecto nuevo «MultiCast Studio»** (recomendado: aísla datos, cuotas y claves; el plan
-   gratuito permite 2 proyectos activos).
-2. Reutilizar TecniLauncher: las tablas llevan prefijo `multicast_beta_` y no tocan las
-   existentes, pero comparten base de datos, Auth y límites.
-
-Pasos (Supabase CLI):
-
-```powershell
-supabase link --project-ref <ref>
-supabase db push                                   # aplica la migración
-# par de claves de autorizaciones (DISTINTO del de actualizaciones)
-cargo run --release --example firmar_version -- generar "$env:USERPROFILE\MultiCastStudio-licencias"
-supabase secrets set MCS_LICENSE_SEED_HEX=<contenido de clave-privada.hex> MCS_LICENSE_PUBKEY_HEX=<clave-publica.hex>
-supabase functions deploy multicast-beta-activate --no-verify-jwt
-supabase functions deploy multicast-beta-admin
-```
-
-Luego:
-1. Rellenar `assets/beta_access.json`:
-   - `"endpoint": "https://<ref>.supabase.co/functions/v1/multicast-beta-activate"`,
-   - `"license_pubkey": "<clave-publica.hex>"`.
-2. Compilar la versión de la beta. **Con `endpoint` vacío, el sistema está desactivado en esa
-   compilación**: así está hoy, para que tu versión actual siga funcionando.
-3. Crear tu usuario administrador en Auth y añadirlo:
-   `insert into public.multicast_beta_admins (user_id, note) values ('<uuid>', 'admin');`
-
-Qué necesito de ti:
-- qué proyecto usar (y su `ref`),
-- autorización para aplicar la migración y desplegar las funciones,
-- autorización para generar las claves de producción,
-- el correo de la cuenta de administrador (no se guarda en el repositorio).
+Proyecto **exclusivo** «MultiCast Studio», separado de TecniLauncher.
+- Procedimiento completo, coste, claves y autorizaciones: **SUPABASE_DEPLOY.md**.
+- **Con `endpoint` vacío en `assets/beta_access.json`, el sistema está desactivado en esa
+  compilación.** Así está hoy.
 
 ## Recuperación ante pérdida de claves
 
@@ -201,7 +172,6 @@ Guardar las claves privadas con copia de seguridad cifrada, separadas de la de a
 - Revocación no inmediata sin conexión (diseño).
 - Atrasar el reloj de Windows no alarga la validez más allá de `exp`, pero permite usar una
   autorización ya caducada si se atrasa la fecha. Riesgo aceptado para la beta.
-- La concurrencia real se garantiza con el bloqueo de fila y el `CHECK`. La prueba automática
-  corre en Postgres embebido (PGlite, una conexión), que ejecuta las peticiones simultáneas en
-  serie. **Pendiente**: repetirla contra un Postgres real o la base de pruebas del proyecto.
+- Concurrencia verificada en PostgreSQL 17 real con 40 conexiones simultáneas (pg_real.test.mjs).
+  Falta repetirla contra la base del proyecto antes de abrir la beta (SUPABASE_DEPLOY.md §3).
 - La IP para los límites viene de `x-forwarded-for` (la pone la pasarela de Supabase).
