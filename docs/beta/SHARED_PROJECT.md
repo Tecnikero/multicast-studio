@@ -84,7 +84,7 @@ supabase db dump --db-url $env:TL_DB -f tl-esquema.sql
 supabase db dump --db-url $env:TL_DB -f tl-datos.sql --use-copy --data-only
 ```
 
-**B. Herramientas de línea de comandos de PostgreSQL 17** (instalador oficial; basta el componente
+**B. Herramientas de PostgreSQL 17** — automatizado con `.\tools\backup-tecnilauncher.ps1` (dump, restauración local y conteo de filas). A mano (instalador oficial; basta el componente
 «Command Line Tools»):
 ```powershell
 pg_dump $env:TL_DB --format=custom --no-owner --no-privileges -f "tl-$(Get-Date -Format yyyyMMdd-HHmm).dump"
