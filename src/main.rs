@@ -12,6 +12,8 @@ mod docks;
 mod dxgicap;
 mod hotkeys;
 mod obsimport;
+#[cfg(feature = "libav")]
+mod libav;
 mod output;
 mod procaudio;
 mod access;

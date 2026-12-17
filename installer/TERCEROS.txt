@@ -6,6 +6,14 @@ Componentes de terceros usados en tiempo de ejecución (NO incluidos en este ins
   para codificar audio y vídeo. Licencia LGPL 2.1+ o GPL 2/3 según la compilación.
   Si este instalador incluye ffmpeg.exe, su licencia y la dirección de su código fuente están en
   FFMPEG_LICENCIA.txt.
+- Bibliotecas de FFmpeg (avcodec-63.dll, avformat-63.dll, avutil-61.dll, swresample-7.dll), solo si
+  este instalador las incluye: el codificador interno las carga dentro de MultiCastStudio.exe.
+  Son un build GPL (incluye libx264, GPL 2+), FFmpeg n9.1 de https://github.com/BtbN/FFmpeg-Builds.
+  Al ir enlazadas en el mismo proceso, el programa distribuido con ellas es una obra combinada bajo
+  la GPL versión 3: quien reciba este instalador tiene derecho a obtener el código fuente completo
+  y correspondiente de MultiCast Studio (cuyo código propio sigue siendo MIT, compatible con la GPL)
+  y de FFmpeg y sus bibliotecas (https://ffmpeg.org/download.html y el enlace del build anterior).
+  Para pedirlo, contacta con el autor por el canal de la beta. Licencia: FFMPEG_LICENCIA.txt.
 - Microsoft Edge WebView2 Runtime: componente de Windows distribuido por Microsoft.
 
 Las bibliotecas Rust enlazadas en el ejecutable y sus licencias (MIT / Apache-2.0 / BSD / Zlib /

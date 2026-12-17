@@ -254,6 +254,7 @@ impl App {
         let cfg = Config::load();
         let fps = cfg.settings.fps;
         let ffmpeg = cfg.settings.ffmpeg_path.clone();
+        let use_libav = cfg.settings.libav;
         let hub = Arc::new(OutputHub::default());
         let mixer = Mixer::new();
         mixer.sync(&cfg.audio);
@@ -308,7 +309,7 @@ impl App {
             dialog: None,
             toasts: Vec::new(),
             save_due: None,
-            encoders: crate::output::available_encoders(&ffmpeg),
+            encoders: crate::output::encoders_for(&ffmpeg, use_libav),
             selftest: crate::selftest::SelfTest::from_env(),
             mixer,
             meters: HashMap::new(),
@@ -2513,6 +2514,11 @@ impl App {
                         ui.label("Actualizaciones");
                         ui.checkbox(&mut s.update_check, "Buscar al iniciar").on_hover_text("Solo consulta si hay una versión nueva; no envía datos tuyos");
                         ui.end_row();
+                        ui.label("Codificador interno");
+                        if ui.checkbox(&mut s.libav, "Usar bibliotecas de FFmpeg (beta)").on_hover_text(crate::output::libav_status()).changed() {
+                            recheck = true;
+                        }
+                        ui.end_row();
                         ui.label("Ruta de FFmpeg");
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut s.ffmpeg_path).hint_text("automático").desired_width(220.0));
@@ -2534,7 +2540,7 @@ impl App {
                     }
                 });
                 if recheck {
-                    self.encoders = crate::output::available_encoders(&s.ffmpeg_path);
+                    self.encoders = crate::output::encoders_for(&s.ffmpeg_path, s.libav);
                 }
                 if save {
                     let new = (**s).clone();
