@@ -1454,8 +1454,9 @@ impl App {
                     if !it.visible {
                         rt = rt.color(MUTED).strikethrough();
                     }
-                    let w = ui.available_width() - 72.0;
-                    let r = ui.add_sized([w.max(40.0), 22.0], egui::Button::selectable(self.selected == Some(it.id), rt));
+                    // nombre a la izquierda; los dos botones con ancho fijo a la derecha
+                    let w = ui.available_width() - 2.0 * 52.0 - 2.0 * ui.spacing().item_spacing.x;
+                    let r = ui.add_sized([w.max(40.0), 22.0], egui::Button::selectable(self.selected == Some(it.id), rt).wrap_mode(egui::TextWrapMode::Truncate));
                     if r.clicked() {
                         self.selected = Some(it.id);
                     }
@@ -1470,10 +1471,10 @@ impl App {
                             }
                         });
                     }
-                    if ui.small_button(if it.visible { "Ver" } else { "Oculto" }).on_hover_text("Mostrar/ocultar").clicked() {
+                    if ui.add_sized([52.0, 22.0], egui::Button::new(if it.visible { "Ver" } else { "Oculto" }).small()).on_hover_text("Mostrar/ocultar").clicked() {
                         toggle_vis = Some(it.id);
                     }
-                    if ui.small_button(if it.locked { "Fijo" } else { "Libre" }).on_hover_text("Bloquear").clicked() {
+                    if ui.add_sized([52.0, 22.0], egui::Button::new(if it.locked { "Fijo" } else { "Libre" }).small()).on_hover_text("Bloquear").clicked() {
                         toggle_lock = Some(it.id);
                     }
                 });
