@@ -262,7 +262,29 @@ fn video_args(s: &Settings) -> Vec<String> {
     a
 }
 
-fn input_args(s: &Settings, audio_port: u16) -> Vec<String> {
+/// Versión principal de FFmpeg (None si no se pudo saber). Se recuerda por ruta.
+fn ffmpeg_major(bin: &str) -> Option<u32> {
+    static CACHE: Mutex<Vec<(String, Option<u32>)>> = Mutex::new(Vec::new());
+    if let Some((_, v)) = CACHE.lock().iter().find(|(b, _)| b == bin) {
+        return *v;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("-version").stdout(Stdio::piped()).stderr(Stdio::null());
+    no_window(&mut cmd);
+    let out = cmd.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let v = parse_ffmpeg_major(&out);
+    CACHE.lock().push((bin.to_string(), v));
+    v
+}
+
+/// «ffmpeg version 9.0.2-full_build…», «ffmpeg version n9.1-54-g…» -> 9. Las de desarrollo («N-12345-g…») dan None.
+fn parse_ffmpeg_major(version_out: &str) -> Option<u32> {
+    let v = version_out.lines().next()?.strip_prefix("ffmpeg version ")?;
+    let v = v.strip_prefix('n').unwrap_or(v);
+    v.split(['.', '-']).next()?.parse().ok()
+}
+
+fn input_args(s: &Settings, audio_port: u16, ffmpeg_major: Option<u32>) -> Vec<String> {
     let size = format!("{}x{}", s.width & !1, s.height & !1);
     let audio_url = format!("tcp://127.0.0.1:{audio_port}");
     [
@@ -278,7 +300,21 @@ fn input_args(s: &Settings, audio_port: u16) -> Vec<String> {
     ]
     .iter()
     .map(|x| x.to_string())
-    .collect()
+    .collect::<Vec<_>>()
+    .into_iter()
+    // FFmpeg 9 solo admite -thread_queue_size en salidas: en una entrada da «Error parsing options
+    // for input file pipe:0» (fallo de un tester). Las de desarrollo sin número se tratan como nuevas.
+    .fold((Vec::new(), false), |(mut v, skip), a| {
+        if skip {
+            return (v, false);
+        }
+        if a == "-thread_queue_size" && ffmpeg_major.is_none_or(|m| m >= 9) {
+            return (v, true);
+        }
+        v.push(a);
+        (v, false)
+    })
+    .0
 }
 
 fn audio_args(s: &Settings) -> Vec<String> {
@@ -362,13 +398,13 @@ impl OutputManager {
         self.enc = None;
         let audio_l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let ts_l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let mut args = input_args(s, audio_l.local_addr()?.port());
+        let bin = ffmpeg_path(&s.ffmpeg_path);
+        let mut args = input_args(s, audio_l.local_addr()?.port(), ffmpeg_major(&bin));
         args.extend(video_args(s));
         args.extend(audio_args(s));
         args.extend(["-f".into(), "mpegts".into(), "-mpegts_flags".into(), "+resend_headers".into()]);
         args.push(format!("tcp://127.0.0.1:{}", ts_l.local_addr()?.port()));
 
-        let bin = ffmpeg_path(&s.ffmpeg_path);
         let mut cmd = Command::new(&bin);
         cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         no_window(&mut cmd);
@@ -1833,6 +1869,23 @@ mod tls_tests {
 #[cfg(test)]
 mod beta_tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_version_and_thread_queue() {
+        assert_eq!(parse_ffmpeg_major("ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright"), Some(9));
+        assert_eq!(parse_ffmpeg_major("ffmpeg version n9.1-54-gc04ebf51dc-20261217 Copyright"), Some(9));
+        assert_eq!(parse_ffmpeg_major("ffmpeg version 7.1.1-essentials_build"), Some(7));
+        assert_eq!(parse_ffmpeg_major("ffmpeg version N-118000-g1234"), None);
+        // build master de gyan (el del tester): fecha en vez de número -> se trata como nueva
+        assert!(parse_ffmpeg_major("ffmpeg version 2026-12-03-git-979c397ce7-essentials_build-www.gyan.dev").is_none_or(|m| m >= 9));
+        let s = Settings::default();
+        assert!(input_args(&s, 1, Some(7)).iter().any(|a| a == "-thread_queue_size"));
+        for v in [Some(9), None] {
+            let a = input_args(&s, 1, v);
+            assert!(!a.iter().any(|a| a == "-thread_queue_size" || a == "512" || a == "1024"), "{a:?}");
+            assert!(a.iter().any(|a| a == "pipe:0"));
+        }
+    }
 
     #[test]
     fn recording_names_never_overwrite_and_bad_folders_fail() {
