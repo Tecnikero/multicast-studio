@@ -91,16 +91,24 @@ export function keyHeaders(key: string): Record<string, string> {
   return key.startsWith("eyJ") ? { apikey: key, Authorization: `Bearer ${key}` } : { apikey: key };
 }
 
-/** Llamada a una función SQL por PostgREST con la clave secreta (solo en el servidor). */
-export function restRpc(url: string, serviceKey: string): Rpc {
+/** Funciones SQL que pueden llamar las Edge Functions (el rol multicast_beta_api solo tiene EXECUTE en estas). */
+export const SQL_FUNCTIONS = new Set([
+  "multicast_beta_rate_hit", "multicast_beta_activate", "multicast_beta_renew", "multicast_beta_is_admin",
+  "multicast_beta_create_invite", "multicast_beta_list_invites", "multicast_beta_list_activations",
+  "multicast_beta_revoke_invite", "multicast_beta_revoke_activation", "multicast_beta_set_max",
+]);
+
+/** Ejecuta `select multicast.<fn>(arg => $1, ...)` con una conexión directa a Postgres del rol
+ *  dedicado multicast_beta_api (no service_role: sin acceso a tablas de TecniLauncher ni a la API REST).
+ *  `query(texto, parámetros)` devuelve filas; en la Edge Function es postgres.js (`sql.unsafe`). */
+export function sqlRpc(query: (text: string, params: unknown[]) => Promise<Array<Record<string, unknown>>>): Rpc {
   return async (fn, args) => {
-    const r = await fetch(`${url}/rest/v1/rpc/${fn}`, {
-      method: "POST",
-      headers: { ...keyHeaders(serviceKey), "Content-Type": "application/json" },
-      body: JSON.stringify(args),
-    });
-    if (!r.ok) throw new Error(`rpc ${fn}: HTTP ${r.status}`);
-    return await r.json();
+    if (!SQL_FUNCTIONS.has(fn)) throw new Error(`función no permitida: ${fn}`);
+    const names = Object.keys(args);
+    if (!names.every((n) => /^p_[a-z_]+$/.test(n))) throw new Error("argumento no válido");
+    const text = `select multicast.${fn}(${names.map((n, i) => `${n} => $${i + 1}`).join(", ")}) as r`;
+    const rows = await query(text, names.map((n) => (args as Record<string, unknown>)[n] ?? null));
+    return rows[0]?.r;
   };
 }
 

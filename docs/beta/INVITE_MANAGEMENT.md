@@ -66,12 +66,12 @@ la autorización (30 días). Ver ACCESS_SYSTEM.md → Revocación.
 ## Sin herramientas (editor SQL del panel de Supabase)
 
 ```sql
-select public.multicast_beta_create_invite('Tester: Ana', 1, '2027-03-31', 'panel');
-select public.multicast_beta_list_invites();
-select public.multicast_beta_list_activations(null);
-select public.multicast_beta_revoke_invite('<invite_id>');
-select public.multicast_beta_revoke_activation('<activation_id>', true);
-select public.multicast_beta_set_max('<invite_id>', 3);
+select multicast.multicast_beta_create_invite('Tester: Ana', 1, '2027-03-31', 'panel');
+select multicast.multicast_beta_list_invites();
+select multicast.multicast_beta_list_activations(null);
+select multicast.multicast_beta_revoke_invite('<invite_id>');
+select multicast.multicast_beta_revoke_activation('<activation_id>', true);
+select multicast.multicast_beta_set_max('<invite_id>', 3);
 ```
 
 ## Pruebas (sin tocar invitaciones reales)

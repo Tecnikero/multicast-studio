@@ -12,6 +12,8 @@ Primera versión para un grupo reducido de usuarios. No es una versión estable.
 - Diagnóstico de rendimiento opcional (Registro → «Medir rendimiento»).
 
 ## Acceso por invitación (preparado; se activa al desplegar el servicio)
+- Servidor en el proyecto Supabase compartido con TecniLauncher, aislado en el esquema
+  `multicast` con un rol propio de mínimo privilegio.
 - Pantalla «Bienvenido a MultiCast Studio Beta»: se introduce un código de invitación una vez.
 - Tras activar funciona sin conexión; la autorización se renueva sola cada pocos días si hay
   Internet. No se piden cuentas, correos ni datos personales.

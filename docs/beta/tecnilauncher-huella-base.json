@@ -1,0 +1,21 @@
+{
+  "proyecto": "TecniLauncher",
+  "obtenida": "2026-12-17",
+  "metodo": "supabase/sql/tecnilauncher_fingerprint.sql (solo catálogo, sin datos de usuarios), antes de cualquier cambio de MultiCast",
+  "nota": "Supabase puede cambiar objetos de auth/storage al actualizar la plataforma; la comprobación decisiva es la que hace tools/apply-migration.mjs dentro de la misma transacción.",
+  "huella": {
+    "columns": [445, "47c371366c9322d018d666ad588e05cf"],
+    "constraints": [207, "0a9b3190553df4cd3b2a4041a46a2ba5"],
+    "default_acls": [27, "17322a5352585f5060c646e9aab6a57c"],
+    "event_triggers": [6, "81148837241726123c9461a509144272"],
+    "extensions": [6, "8141e509526e8f0fb875af0cf6d1f7a0"],
+    "functions": [119, "eb33345c743a067a6d57cc1c9bcff5cc"],
+    "indexes": [176, "5ad97f95d1b69c7decde42bcafbc1357"],
+    "policies": [20, "c15a8624360b45721b56b0c9042f05a6"],
+    "publications": [2, "511ada3c1ef6ca4dc5cd3b67cb882174"],
+    "roles": [30, "8f52ae4a8d23de3e9024d6e07a8ada32"],
+    "schemas": [14, "af4c85213a344cfee1133b3c6b3449c6"],
+    "tables": [77, "4a8e80059e46989c613b616a1ce37c99"],
+    "triggers": [13, "72bc5c7bcd6a38c54594b5eb7a0c4c10"]
+  }
+}

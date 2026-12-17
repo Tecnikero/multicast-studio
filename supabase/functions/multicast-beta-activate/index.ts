@@ -1,13 +1,16 @@
 // Edge Function pública de activación de la beta (verify_jwt = false: el cliente no lleva claves).
-// Secretos necesarios: MCS_LICENSE_SEED_HEX, MCS_LICENSE_PUBKEY_HEX (par Ed25519 de autorizaciones).
-// SUPABASE_URL y las claves del proyecto (SUPABASE_SECRET_KEYS o, en proyectos antiguos,
-// SUPABASE_SERVICE_ROLE_KEY) las aporta Supabase al ejecutar la función.
-import { ed25519Signer, handleActivate, projectKeys, restRpc } from "../_shared/multicast_beta.ts";
+// Secretos: MCS_LICENSE_SEED_HEX, MCS_LICENSE_PUBKEY_HEX (par Ed25519 de autorizaciones) y
+// MCS_DB_URL (conexión del rol dedicado multicast_beta_api por el pooler en modo transacción).
+// No usa la clave secreta del proyecto: en el proyecto compartido con TecniLauncher, esta función
+// solo puede ejecutar las funciones del esquema `multicast`.
+import postgres from "npm:postgres@3.4.7";
+import { ed25519Signer, handleActivate, sqlRpc } from "../_shared/multicast_beta.ts";
 
 const env = (k: string) => Deno.env.get(k) ?? "";
-const keys = projectKeys((k) => Deno.env.get(k));
+// prepare: false -> compatible con el pooler en modo transacción (puerto 6543)
+const sql = postgres(env("MCS_DB_URL"), { prepare: false, max: 3, idle_timeout: 20, connect_timeout: 10 });
 const deps = {
-  rpc: restRpc(env("SUPABASE_URL"), keys.secret),
+  rpc: sqlRpc((text, params) => sql.unsafe(text, params as never[])),
   signer: await ed25519Signer(env("MCS_LICENSE_SEED_HEX"), env("MCS_LICENSE_PUBKEY_HEX")),
 };
 

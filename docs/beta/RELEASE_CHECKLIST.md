@@ -17,7 +17,9 @@ Cada punto necesita evidencia (salida de comando, captura o archivo).
 - [ ] Generar un paquete de diagnóstico con un perfil de prueba y revisar a mano que no tenga secretos.
 
 ## Acceso por invitación (ACCESS_SYSTEM.md)
-- [ ] Migración aplicada y funciones desplegadas en el proyecto **exclusivo «MultiCast Studio»** (SUPABASE_DEPLOY.md); registro de Auth desactivado.
+- [ ] Copia de seguridad de TecniLauncher hecha, cifrada y validada (SHARED_PROJECT.md §4).
+- [ ] Migración aplicada con `tools/apply-migration.mjs` (huella sin cambios) y funciones desplegadas en el proyecto compartido de TecniLauncher (SHARED_PROJECT.md §7). **No** se tocó la configuración de Auth.
+- [ ] `tools/tecnilauncher-regression.mjs --comparar` sin regresiones.
 - [ ] `node tools/smoke-test-beta.mjs` todo OK (y con `MCS_SMOKE_CODE`); `npm run test:pg` contra la base del proyecto antes de abrir la beta.
 - [ ] Copia cifrada de las claves de autorizaciones verificada (`tools/beta-keys.mjs verificar`) y guardada en dos sitios.
 - [ ] Secretos `MCS_LICENSE_SEED_HEX` y `MCS_LICENSE_PUBKEY_HEX` fijados; par de claves distinto del de actualizaciones y con copia de seguridad.

@@ -45,3 +45,5 @@
 - Reinstalar Windows o borrar `%APPDATA%\MultiCastStudio` exige volver a activar (consume otra
   plaza del código; el administrador puede liberar la anterior).
 - Al ser software MIT, quien recompile puede quitar la comprobación: es control de acceso, no DRM.
+- Comparte proyecto Supabase con TecniLauncher: cuotas, caídas y secretos de Edge Functions
+  compartidos (SHARED_PROJECT.md §3).

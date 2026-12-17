@@ -6,7 +6,7 @@ Supabase, no se desplegó ninguna función y no se generaron claves de producci�
 ## Arquitectura
 
 ```
-MultiCast (Rust) ──HTTPS──► Edge Function multicast-beta-activate ──service_role──► funciones SQL ──► tablas (RLS, sin acceso público)
+MultiCast (Rust) ──HTTPS──► Edge Function multicast-beta-activate ──rol multicast_beta_api (pooler)──► funciones SQL multicast.* ──► tablas (RLS, sin acceso)
                               (pública, sin JWT; firma autorizaciones Ed25519)
 Administrador ──login Supabase Auth──► Edge Function multicast-beta-admin (JWT + lista de admins) ──► funciones SQL
 ```
@@ -36,7 +36,9 @@ Diferencias con la propuesta inicial:
 Garantías:
 - **RLS activado y forzado sin políticas**, y `revoke all` a `anon`/`authenticated`: la API
   pública no lee ni escribe nada (probado).
-- Funciones ejecutables **solo por `service_role`** (probado).
+- Todo en el esquema propio `multicast`, no expuesto por la API REST. Funciones ejecutables
+  **solo por el rol `multicast_beta_api`** (las Edge Functions); ni anon, ni authenticated, ni
+  service_role (probado). El rol no puede leer ninguna tabla directamente.
 - **Activación atómica**: `select … for update` sobre la invitación y contador en la misma
   transacción. Además, el `CHECK (activation_count <= max_activations)` hace imposible superar
   el límite aunque hubiera un error de lógica (probado).
@@ -139,17 +141,19 @@ costa de exigir conexión más a menudo.
 
 Ver INVITE_MANAGEMENT.md.
 - `multicast-beta-admin` exige un **JWT de Supabase Auth**, validado en el código contra Auth, y que el usuario esté
-  en `multicast_beta_admins`; nunca usa ni expone `service_role` en el cliente.
+  en `multicast_beta_admins`; nunca usa ni expone claves secretas en el cliente.
 - Alternativa sin herramientas: el editor SQL del panel de Supabase, que ya exige iniciar sesión
   como dueño del proyecto.
 
-No existe un panel administrativo de TecniStudio. En el proyecto Supabase disponible
-(TecniLauncher) no hay tablas de administración reutilizables.
+No existe un panel administrativo de TecniStudio. El administrador es tu usuario existente de
+TecniLauncher (su UUID en `multicast.multicast_beta_admins`).
 
 ## Configuración de Supabase y despliegue
 
-Proyecto **exclusivo** «MultiCast Studio», separado de TecniLauncher.
-- Procedimiento completo, coste, claves y autorizaciones: **SUPABASE_DEPLOY.md**.
+Proyecto **compartido con TecniLauncher**, aislado por esquema (`multicast`), rol
+(`multicast_beta_api`) y nombres.
+- Compatibilidad, riesgos, copia de seguridad, migración, reversión y autorizaciones:
+  **SHARED_PROJECT.md**. Claves Ed25519: **SUPABASE_DEPLOY.md**.
 - **Con `endpoint` vacío en `assets/beta_access.json`, el sistema está desactivado en esa
   compilación.** Así está hoy.
 
@@ -159,7 +163,8 @@ Proyecto **exclusivo** «MultiCast Studio», separado de TecniLauncher.
 |---|---|---|
 | Clave privada de autorizaciones **perdida** | No se pueden emitir ni renovar autorizaciones con la clave actual | Generar un par nuevo, publicar una versión con la nueva clave pública y fijar los secretos. Las instalaciones antiguas siguen hasta caducar (≤ 30 días); después actualizan y renuevan con su código |
 | Clave privada **filtrada** | Alguien podría firmar autorizaciones válidas para esa versión | Igual que arriba, cuanto antes. Las autorizaciones falsas dejan de valer en versiones con la clave nueva |
-| `service_role` filtrada | Acceso total al proyecto | Rotar las claves en el panel de Supabase |
+| Clave secreta del proyecto filtrada | Acceso total al proyecto (TecniLauncher y MultiCast) | Rotar las claves en el panel de Supabase |
+| Contraseña de `multicast_beta_api` filtrada | Solo llamar a las funciones de MultiCast | `alter role multicast_beta_api password '…'` y actualizar `MCS_DB_URL` |
 | Contraseña de administrador | Gestión de invitaciones | Cambiarla en Auth; quitar su fila de `multicast_beta_admins` |
 
 Guardar las claves privadas con copia de seguridad cifrada, separadas de la de actualizaciones.
@@ -173,5 +178,5 @@ Guardar las claves privadas con copia de seguridad cifrada, separadas de la de a
 - Atrasar el reloj de Windows no alarga la validez más allá de `exp`, pero permite usar una
   autorización ya caducada si se atrasa la fecha. Riesgo aceptado para la beta.
 - Concurrencia verificada en PostgreSQL 17 real con 40 conexiones simultáneas (pg_real.test.mjs).
-  Falta repetirla contra la base del proyecto antes de abrir la beta (SUPABASE_DEPLOY.md §3).
+  Repetida a través del rol dedicado y con un esquema simulado de TecniLauncher (SHARED_PROJECT.md §6).
 - La IP para los límites viene de `x-forwarded-for` (la pone la pasarela de Supabase).

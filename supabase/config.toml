@@ -1,11 +1,11 @@
-# Supabase CLI: proyecto EXCLUSIVO de MultiCast Studio (no TecniLauncher).
-# project_id es solo el nombre local de la CLI; el proyecto remoto se elige con `supabase link`.
+# Supabase CLI, solo para las Edge Functions de MultiCast Studio.
+# Van en el proyecto COMPARTIDO con TecniLauncher (ver docs/beta/SHARED_PROJECT.md):
+# * NO hay sección [auth] ni otras de configuración global a propósito: este archivo nunca debe
+#   cambiar la configuración del proyecto (registro de usuarios, correo, etc.) de TecniLauncher.
+#   No ejecutes `supabase config push` desde aquí.
+# * La migración NO se aplica con `supabase db push` (el historial remoto es de TecniLauncher):
+#   se aplica con tools/apply-migration.mjs.
 project_id = "multicast-studio"
-
-[auth]
-# Nadie puede registrarse: el único usuario es el administrador, creado a mano en el panel.
-enable_signup = false
-enable_anonymous_sign_ins = false
 
 [functions.multicast-beta-activate]
 # pública: el cliente no envía ninguna clave de Supabase
@@ -13,6 +13,6 @@ verify_jwt = false
 
 [functions.multicast-beta-admin]
 # El JWT del usuario se valida en el código (GET /auth/v1/user) y además debe estar en
-# multicast_beta_admins. La comprobación de la pasarela (verify_jwt) solo entiende las claves
-# heredadas, así que se desactiva como recomienda Supabase para las claves nuevas.
+# multicast.multicast_beta_admins. La comprobación de la pasarela (verify_jwt) solo entiende las
+# claves heredadas, así que se desactiva como recomienda Supabase para las claves nuevas.
 verify_jwt = false

@@ -1,0 +1,9 @@
+{
+  "name": "multicast-tools",
+  "private": true,
+  "type": "module",
+  "description": "Herramientas de administración de la beta. Solo apply-migration necesita dependencias.",
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

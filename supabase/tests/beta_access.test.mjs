@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { generateKeyPairSync, verify, createPublicKey, randomBytes } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
-import { ed25519Signer, handleActivate, handleAdmin, sha256Hex, projectKeys, keyHeaders, restRpc } from "../functions/_shared/multicast_beta.ts";
+import { ed25519Signer, handleActivate, handleAdmin, sha256Hex, projectKeys, keyHeaders, sqlRpc } from "../functions/_shared/multicast_beta.ts";
 
 const here = new URL(".", import.meta.url);
 let db, deps, adminDeps, pubHex, keyObj;
@@ -22,14 +22,11 @@ before(async () => {
   const jwk = privateKey.export({ format: "jwk" });
   pubHex = hex(b64d(jwk.x));
   keyObj = publicKey;
-  const rpc = async (fn, args) => {
-    const names = Object.keys(args);
-    const sql = `select public.${fn}(${names.map((k, i) => `${k} => $${i + 1}`).join(", ")}) as r`;
-    return (await db.query(sql, Object.values(args))).rows[0].r;
-  };
+  // mismo adaptador que la Edge Function (sqlRpc), sobre PGlite
+  const rpc = sqlRpc(async (text, params) => (await db.query(text, params)).rows);
   deps = { rpc, signer: await ed25519Signer(hex(b64d(jwk.d)), pubHex), ipPerHour: 1000, installPerHour: 1000 };
   adminDeps = { ...deps, getUser: async (t) => (t === "token-admin" ? "11111111-1111-1111-1111-111111111111" : t === "token-otro" ? "22222222-2222-2222-2222-222222222222" : null) };
-  await db.query("insert into public.multicast_beta_admins (user_id) values ('11111111-1111-1111-1111-111111111111')");
+  await db.query("insert into multicast.multicast_beta_admins (user_id) values ('11111111-1111-1111-1111-111111111111')");
 });
 
 const newInstall = () => randomBytes(32).toString("hex");
@@ -62,14 +59,14 @@ test("los códigos son largos, aleatorios y se guardan solo como hash", async ()
   const b = await newInvite();
   assert.match(a.code, /^MCS(-[0-9A-HJKMNP-TV-Z]{5}){5}$/);
   assert.notEqual(a.code, b.code);
-  const rows = (await db.query("select code_hash from public.multicast_beta_invites")).rows;
+  const rows = (await db.query("select code_hash from multicast.multicast_beta_invites")).rows;
   assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.code_hash)));
-  const dump = JSON.stringify((await db.query("select * from public.multicast_beta_invites")).rows);
+  const dump = JSON.stringify((await db.query("select * from multicast.multicast_beta_invites")).rows);
   assert.ok(!dump.includes(a.code.replace(/-/g, "").slice(3)), "el código en claro no está en la tabla");
   // normalización: minúsculas, sin guiones, O→0, I/L→1
   const sloppy = a.code.toLowerCase().replace(/-/g, " ").replace(/0/g, "o").replace(/1/g, "l");
-  const h1 = (await db.query("select public.multicast_beta_code_hash($1) h", [a.code])).rows[0].h;
-  const h2 = (await db.query("select public.multicast_beta_code_hash($1) h", [sloppy])).rows[0].h;
+  const h1 = (await db.query("select multicast.multicast_beta_code_hash($1) h", [a.code])).rows[0].h;
+  const h2 = (await db.query("select multicast.multicast_beta_code_hash($1) h", [sloppy])).rows[0].h;
   assert.equal(h1, h2);
 });
 
@@ -127,7 +124,7 @@ test("7·17 reintentos de la misma instalación no consumen plazas", async () =>
   const c = await activate(inv.code.toLowerCase(), install);
   assert.ok(a.ok && b.ok && c.ok);
   assert.equal(JSON.parse(a.license.datos).activation, JSON.parse(c.license.datos).activation);
-  const row = (await db.query("select activation_count from public.multicast_beta_invites where id = $1", [inv.id])).rows[0];
+  const row = (await db.query("select activation_count from multicast.multicast_beta_invites where id = $1", [inv.id])).rows[0];
   assert.equal(row.activation_count, 1);
 });
 
@@ -136,11 +133,11 @@ test("9 activaciones simultáneas no superan el límite", async () => {
   const results = await Promise.all(Array.from({ length: 12 }, () => activate(inv.code, newInstall())));
   assert.equal(results.filter((r) => r.ok).length, 3);
   assert.equal(results.filter((r) => r.error === "full").length, 9);
-  const row = (await db.query("select activation_count, (select count(*)::int from public.multicast_beta_activations where invite_id = $1) n from public.multicast_beta_invites where id = $1", [inv.id])).rows[0];
+  const row = (await db.query("select activation_count, (select count(*)::int from multicast.multicast_beta_activations where invite_id = $1) n from multicast.multicast_beta_invites where id = $1", [inv.id])).rows[0];
   assert.equal(row.activation_count, 3);
   assert.equal(row.n, 3);
   // y la propia base de datos lo impide aunque la lógica fallara (CHECK)
-  await assert.rejects(db.query("update public.multicast_beta_invites set activation_count = max_activations + 1 where id = $1", [inv.id]));
+  await assert.rejects(db.query("update multicast.multicast_beta_invites set activation_count = max_activations + 1 where id = $1", [inv.id]));
 });
 
 test("18 revocación y renovación", async () => {
@@ -174,7 +171,7 @@ test("una invitación caducada no corta las activaciones ya hechas", async () =>
   const inv = await newInvite();
   const install = newInstall();
   const act = JSON.parse((await activate(inv.code, install)).license.datos).activation;
-  await db.query("update public.multicast_beta_invites set expires_at = now() - interval '1 day' where id = $1", [inv.id]);
+  await db.query("update multicast.multicast_beta_invites set expires_at = now() - interval '1 day' where id = $1", [inv.id]);
   const r = await (await handleActivate(post({ action: "renew", activation_id: act, installation_id: install }), deps)).json();
   assert.equal(r.ok, true);
 });
@@ -223,10 +220,10 @@ test("administración exige usuario autenticado y en la lista", async () => {
 test("la API pública (anon/authenticated) no puede tocar tablas ni funciones", async () => {
   for (const role of ["anon", "authenticated"]) {
     await db.exec(`set role ${role}`);
-    await assert.rejects(db.query("select * from public.multicast_beta_invites"), /permission denied/);
-    await assert.rejects(db.query("select * from public.multicast_beta_activations"), /permission denied/);
-    await assert.rejects(db.query("select public.multicast_beta_create_invite()"), /permission denied/);
-    await assert.rejects(db.query("select public.multicast_beta_activate('x', repeat('a',64))"), /permission denied/);
+    await assert.rejects(db.query("select * from multicast.multicast_beta_invites"), /permission denied/);
+    await assert.rejects(db.query("select * from multicast.multicast_beta_activations"), /permission denied/);
+    await assert.rejects(db.query("select multicast.multicast_beta_create_invite()"), /permission denied/);
+    await assert.rejects(db.query("select multicast.multicast_beta_activate('x', repeat('a',64))"), /permission denied/);
     await db.exec("reset role");
   }
   const rls = (await db.query("select relname, relrowsecurity from pg_class where relname like 'multicast_beta_%' and relkind = 'r'")).rows;
@@ -241,12 +238,12 @@ test("claves del proyecto: nuevas sb_… y heredadas", async () => {
   assert.equal(projectKeys((k) => ({ SUPABASE_SECRET_KEYS: "no-json", SUPABASE_SERVICE_ROLE_KEY: "eyJc" })[k]).secret, "eyJc");
   assert.deepEqual(keyHeaders("sb_secret_X"), { apikey: "sb_secret_X" }, "las claves nuevas no van como Bearer");
   assert.ok(keyHeaders("eyJabc").Authorization);
-  // restRpc envía la cabecera correcta y nunca la clave en la URL
+  // sqlRpc: solo funciones permitidas, argumentos con nombre seguro, esquema multicast
   const seen = [];
-  const orig = globalThis.fetch;
-  globalThis.fetch = async (u, init) => { seen.push({ u, h: init.headers }); return new Response("{}", { status: 200 }); };
-  try { await restRpc("https://x.invalid", "sb_secret_X")("multicast_beta_is_admin", { p_user: "u" }); } finally { globalThis.fetch = orig; }
-  assert.equal(seen[0].u, "https://x.invalid/rest/v1/rpc/multicast_beta_is_admin");
-  assert.equal(seen[0].h.apikey, "sb_secret_X");
-  assert.equal(seen[0].h.Authorization, undefined);
+  const q = async (text, params) => { seen.push({ text, params }); return [{ r: true }]; };
+  assert.equal(await sqlRpc(q)("multicast_beta_is_admin", { p_user_id: "u" }), true);
+  assert.equal(seen[0].text, "select multicast.multicast_beta_is_admin(p_user_id => $1) as r");
+  assert.deepEqual(seen[0].params, ["u"]);
+  await assert.rejects(sqlRpc(q)("amigos_overview", { p_me: "x" }), /no permitida/, "no puede llamar funciones de TecniLauncher");
+  await assert.rejects(sqlRpc(q)("multicast_beta_is_admin", { "p_x); drop table x; --": 1 }), /no válido/);
 });

@@ -36,6 +36,11 @@ for (const t of ["multicast_beta_invites", "multicast_beta_activations", "multic
   check(!r.ok || body.trim() === "[]", `API pública sin acceso a ${t}`, `HTTP ${r.status}`);
   if (r.ok && body.trim() === "[]") console.log("      (devuelve vacío en vez de error: revisa los permisos de la tabla)");
 }
+// el esquema propio `multicast` no está expuesto: pedirlo explícitamente también debe fallar
+r = await fetch(`${url}/rest/v1/multicast_beta_invites?select=*&limit=1`, { headers: { ...apiHeaders, "Accept-Profile": "multicast" } });
+check(!r.ok, "API pública no expone el esquema multicast", `HTTP ${r.status}`);
+r = await post(`${url}/rest/v1/rpc/multicast_beta_list_invites`, {}, { ...apiHeaders, "Content-Profile": "multicast" });
+check(!r.ok, "API pública no ejecuta funciones del esquema multicast", `HTTP ${r.status}`);
 for (const f of ["multicast_beta_create_invite", "multicast_beta_list_invites", "multicast_beta_activate"]) {
   r = await post(`${url}/rest/v1/rpc/${f}`, {}, apiHeaders);
   check(!r.ok, `API pública no puede ejecutar ${f}`, `HTTP ${r.status}`);
