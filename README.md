@@ -43,11 +43,16 @@
 
 ## Instalación
 
-1. Descarga `MultiCastStudio.exe` desde [Releases](../../releases).
-2. Instala FFmpeg si no lo tienes.
-3. Abre el programa. No necesita instalación.
+> **Versión actual: 0.2.0-beta.1 (beta cerrada).** Ver [docs/beta](docs/beta/BETA_READINESS.md).
 
-La configuración se guarda en `%APPDATA%\MultiCastStudio\config.json`.
+1. Ejecuta `MultiCastStudio-<versión>-Setup.exe` (por usuario, sin administrador) o usa el
+   `-portable.exe`, que no necesita instalación.
+2. Instala FFmpeg si no lo tienes: `winget install Gyan.FFmpeg`.
+3. Abre el programa. «ℹ Acerca de» muestra la versión, las notas, las actualizaciones y permite
+   exportar un paquete de diagnóstico.
+
+La configuración se guarda en `%APPDATA%\MultiCastStudio\config.json` y se conserva al
+actualizar o desinstalar. Detalles: [docs/beta/INSTALLATION.md](docs/beta/INSTALLATION.md).
 
 ## Primeros pasos
 

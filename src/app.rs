@@ -44,7 +44,24 @@ enum Dialog {
     RenameScene { id: u64, name: String, is_new: bool },
     ConfirmStop,
     Log,
+    About { desc: String, result: Option<Result<std::path::PathBuf, String>> },
+    ConfirmExit,
 }
+
+/// Estado del buscador de actualizaciones (hilo en segundo plano).
+#[derive(Clone, Default)]
+pub enum UpdState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::Manifest),
+    Downloading(crate::update::Manifest, Arc<std::sync::atomic::AtomicU64>),
+    Ready(crate::update::Manifest, std::path::PathBuf),
+    Error(String),
+}
+
+const RELEASE_NOTES: &str = include_str!("../docs/beta/CHANGELOG_BETA.md");
 
 enum AddStep {
     Pick,
@@ -117,6 +134,14 @@ pub struct App {
     ev_demo: Vec<crate::chat::ChatEvent>,
     hotkeys: crate::hotkeys::Hotkeys,
     hk_open: bool,
+    upd: Arc<Mutex<UpdState>>,
+    upd_hidden: bool,
+    /// Instalador verificado que se abrirá al cerrar la app.
+    install_on_exit: Option<(crate::update::Manifest, std::path::PathBuf)>,
+    /// Información del sistema para «Acerca de» y el paquete de diagnóstico (se calcula aparte).
+    sysinfo: Arc<Mutex<Option<String>>>,
+    gpu_name: String,
+    exit_ok: bool,
     /// Atajo que se está asignando (esperando la tecla).
     hk_capture: Option<HotkeyAction>,
     hk_probe: crate::hotkeys::KeyProbe,
@@ -216,6 +241,15 @@ impl App {
                 crate::hotkeys::Hotkeys::start(move || c.request_repaint())
             },
             hk_open: false,
+            upd: Arc::new(Mutex::new(UpdState::Idle)),
+            upd_hidden: false,
+            install_on_exit: None,
+            sysinfo: Arc::new(Mutex::new(None)),
+            gpu_name: {
+                let i = rs.adapter.get_info();
+                format!("{} ({:?}, controlador {})", i.name, i.backend, i.driver_info)
+            },
+            exit_ok: false,
             hk_capture: None,
             hk_probe: Default::default(),
             dock_rects: Vec::new(),
@@ -226,7 +260,117 @@ impl App {
         if !app.encoders.0 {
             app.toast("No se encontró FFmpeg. Instálalo (winget install ffmpeg) o indica su ruta en Ajustes.", true);
         }
+        if crate::report::webview2_version().is_none() {
+            app.toast("No se encontró WebView2 Runtime: las fuentes de navegador y el chat no funcionarán. Instálalo desde la web de Microsoft.", true);
+        }
+        if app.shared.lock().cfg.settings.update_check && app.selftest.is_none() {
+            app.check_updates(Duration::from_secs(20));
+        }
         app
+    }
+
+    /// Busca actualizaciones en segundo plano (no bloquea la interfaz).
+    fn check_updates(&self, delay: Duration) {
+        let upd = self.upd.clone();
+        {
+            let mut u = upd.lock();
+            if matches!(*u, UpdState::Checking | UpdState::Downloading(..)) {
+                return;
+            }
+            *u = UpdState::Checking;
+        }
+        let _ = std::thread::Builder::new().name("actualizaciones".into()).spawn(move || {
+            std::thread::sleep(delay);
+            let r = crate::update::check(&crate::update::url());
+            let new = match r {
+                Ok(Some(m)) => {
+                    crate::output::log_to_file(&format!("[ACTUALIZACIÓN] disponible {} (firma verificada)", m.version));
+                    // si ya estaba descargada y verificada, queda lista
+                    let p = crate::update::download_dir().join(&m.file);
+                    if crate::update::verify_file(&p, &m) { UpdState::Ready(m, p) } else { UpdState::Available(m) }
+                }
+                Ok(None) => UpdState::UpToDate,
+                Err(e) => {
+                    crate::output::log_to_file(&format!("[ACTUALIZACIÓN] no se pudo comprobar: {e}"));
+                    UpdState::Error(e.to_string())
+                }
+            };
+            *upd.lock() = new;
+        });
+    }
+
+    fn download_update(&self, m: crate::update::Manifest) {
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        *self.upd.lock() = UpdState::Downloading(m.clone(), done.clone());
+        let upd = self.upd.clone();
+        let _ = std::thread::Builder::new().name("actualizaciones".into()).spawn(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let new = match crate::update::download(&m, &crate::update::download_dir(), &done, &cancel) {
+                Ok(p) => {
+                    crate::output::log_to_file(&format!("[ACTUALIZACIÓN] {} descargada y verificada (SHA-256 firmado)", m.version));
+                    UpdState::Ready(m, p)
+                }
+                Err(e) => {
+                    crate::output::log_to_file(&format!("[ACTUALIZACIÓN] {e}"));
+                    UpdState::Error(e.to_string())
+                }
+            };
+            *upd.lock() = new;
+        });
+    }
+
+    fn open_about(&mut self) {
+        if self.sysinfo.lock().is_none() {
+            let (slot, gpu, ff) = (self.sysinfo.clone(), self.gpu_name.clone(), self.shared.lock().cfg.settings.ffmpeg_path.clone());
+            std::thread::spawn(move || {
+                let s = format!(
+                    "MultiCast Studio {} (beta)\nSistema: {}\nCPU: {}\nMemoria: {:.1} GB\nGPU: {gpu}\nFFmpeg: {}\nWebView2: {}",
+                    crate::update::CURRENT,
+                    crate::report::windows_version(),
+                    crate::report::cpu_name(),
+                    crate::report::ram_gb(),
+                    crate::report::ffmpeg_version(&ff),
+                    crate::report::webview2_version().unwrap_or_else(|| "NO INSTALADO".into())
+                );
+                *slot.lock() = Some(s);
+            });
+        }
+        self.dialog = Some(Dialog::About { desc: String::new(), result: None });
+    }
+
+    /// Resumen de la configuración para el diagnóstico: solo números y tipos, nada privado.
+    fn config_summary(&self) -> String {
+        let c = self.shared.lock().cfg.clone();
+        let s = &c.settings;
+        let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+        for it in c.scenes.iter().flat_map(|s| s.items.iter()) {
+            let k = format!("{:?}", it.kind);
+            *kinds.entry(k.split([' ', '{', '(']).next().unwrap_or("?").to_string()).or_default() += 1;
+        }
+        let mut plats: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for d in &c.destinations {
+            let e = plats.entry(d.platform.name().to_string()).or_default();
+            e.0 += 1;
+            e.1 += d.enabled as usize;
+        }
+        format!(
+            "\n== Ajustes ==\nLienzo {}x{} a {} FPS · codificador {:?} · vídeo {} kb/s · audio {} kb/s · fotograma clave {} s · grabación {} · vista previa {} FPS · transición {:?}\n\n== Escenas ==\n{} escenas · fuentes por tipo: {:?}\n\n== Destinos ==\n{:?} (plataforma: (total, activos))\n\n== Salidas ahora ==\nemitiendo: {} · grabando: {}\n",
+            s.width,
+            s.height,
+            s.fps,
+            s.encoder,
+            s.video_bitrate,
+            s.audio_bitrate,
+            s.keyframe_sec,
+            if s.record_mkv { "MKV" } else { "MP4" },
+            s.preview_fps,
+            s.transition,
+            c.scenes.len(),
+            kinds,
+            plats,
+            self.outputs.is_active(Kind::Stream),
+            self.outputs.is_active(Kind::Record),
+        )
     }
 
     // ------------------------------------------------------------ atajos de teclado
@@ -594,6 +738,9 @@ impl App {
             ui.label(egui::RichText::new("Studio").size(16.0).color(ACCENT).strong());
             ui.add_space(14.0);
             let live = self.outputs.session(Kind::Stream);
+            ui.label(egui::RichText::new(format!("BETA {}", crate::update::CURRENT)).size(10.0).color(Color32::from_rgb(245, 166, 35)))
+                .on_hover_text("Versión de prueba (beta cerrada). Si algo falla: «ℹ Acerca de» → Exportar diagnóstico.");
+            ui.add_space(8.0);
             badge(ui, if live.is_some() { "EN DIRECTO" } else { "OFFLINE" }, if live.is_some() { LIVE } else { Color32::from_gray(60) });
             if let Some(r) = self.outputs.session(Kind::Record) {
                 badge(ui, &format!("● REC {}", fmt_time(r.started.elapsed())), Color32::from_rgb(120, 30, 40));
@@ -619,6 +766,16 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("ℹ Acerca de").on_hover_text("Versión, notas, actualizaciones y exportar diagnóstico").clicked() {
+                    self.open_about();
+                }
+                let upd = self.upd.lock().clone();
+                if !self.upd_hidden
+                    && let UpdState::Available(m) | UpdState::Ready(m, _) = &upd
+                    && ui.button(egui::RichText::new(format!("⬆ {}", m.version)).color(OK)).on_hover_text("Hay una versión nueva").clicked()
+                {
+                    self.open_about();
+                }
                 if ui.button("⚙ Ajustes").clicked() {
                     let s = self.shared.lock().cfg.settings.clone();
                     self.dialog = Some(Dialog::Settings(Box::new(s)));
@@ -2121,6 +2278,9 @@ impl App {
                         });
                         ui.end_row();
                         section(ui, "Avanzado");
+                        ui.label("Actualizaciones");
+                        ui.checkbox(&mut s.update_check, "Buscar al iniciar").on_hover_text("Solo consulta si hay una versión nueva; no envía datos tuyos");
+                        ui.end_row();
                         ui.label("Ruta de FFmpeg");
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut s.ffmpeg_path).hint_text("automático").desired_width(220.0));
@@ -2336,6 +2496,160 @@ impl App {
                         }
                     });
                 });
+            }
+            Dialog::ConfirmExit => {
+                egui::Window::new("Cerrar MultiCast").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label("Hay una emisión o grabación activa. Al cerrar se detienen y la grabación se guarda.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("Detener y cerrar").color(Color32::WHITE)).fill(LIVE)).clicked() {
+                            self.exit_ok = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Dialog::About { desc, result } => {
+                let info = self.sysinfo.lock().clone();
+                let upd = self.upd.lock().clone();
+                let busy = !self.outputs.sessions.is_empty();
+                let mut gen_pkg = false;
+                let mut action: Option<u8> = None;
+                egui::Window::new("ℹ Acerca de MultiCast Studio").open(&mut open).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("MultiCast Studio {}", crate::update::CURRENT)).size(16.0).strong());
+                        ui.label(egui::RichText::new("BETA CERRADA").color(Color32::from_rgb(245, 166, 35)).strong());
+                    });
+                    ui.label(egui::RichText::new("Versión de prueba: puede tener errores. Licencia MIT. FFmpeg es un programa aparte (LGPL/GPL).").color(MUTED).size(11.0));
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Información técnica").default_open(false).show(ui, |ui| {
+                        ui.label(egui::RichText::new(info.clone().unwrap_or_else(|| "Calculando…".into())).monospace().size(11.0));
+                    });
+                    egui::CollapsingHeader::new("Notas de la versión").default_open(false).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            ui.label(egui::RichText::new(RELEASE_NOTES).size(11.5));
+                        });
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Actualizaciones").strong());
+                    match &upd {
+                        UpdState::Idle => {
+                            ui.label("Sin comprobar.");
+                        }
+                        UpdState::Checking => {
+                            ui.label("Comprobando…");
+                        }
+                        UpdState::UpToDate => {
+                            ui.label("Tienes la versión más reciente.");
+                        }
+                        UpdState::Error(e) => {
+                            ui.colored_label(Color32::from_rgb(245, 166, 35), format!("No se pudo comprobar: {e}"));
+                        }
+                        UpdState::Available(m) | UpdState::Ready(m, _) | UpdState::Downloading(m, _) => {
+                            ui.label(egui::RichText::new(format!("Disponible: {} (firma verificada)", m.version)).color(OK));
+                            egui::ScrollArea::vertical().id_salt("notas_upd").max_height(120.0).show(ui, |ui| {
+                                ui.label(egui::RichText::new(&m.notes).size(11.5));
+                            });
+                            ui.label(egui::RichText::new(format!("Instalador: {} · {:.1} MB · SHA-256 {}…", m.file, m.size as f64 / 1048576.0, &m.sha256[..16])).color(MUTED).size(11.0));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if !matches!(upd, UpdState::Checking | UpdState::Downloading(..)) && ui.button("Buscar actualizaciones").clicked() {
+                            action = Some(0);
+                        }
+                        match &upd {
+                            UpdState::Available(_) => {
+                                if ui.add_enabled(!busy, egui::Button::new("⬇ Descargar")).on_disabled_hover_text("Detén la emisión y la grabación primero").clicked() {
+                                    action = Some(1);
+                                }
+                                if ui.button("Más tarde").clicked() {
+                                    action = Some(3);
+                                }
+                            }
+                            UpdState::Downloading(m, done) => {
+                                let d = done.load(std::sync::atomic::Ordering::Relaxed);
+                                ui.add(egui::ProgressBar::new(d as f32 / m.size.max(1) as f32).desired_width(240.0).show_percentage());
+                            }
+                            UpdState::Ready(..) => {
+                                if self.install_on_exit.is_some() {
+                                    ui.label("Se instalará al cerrar MultiCast.");
+                                } else if ui
+                                    .add_enabled(!busy, egui::Button::new("Instalar al cerrar"))
+                                    .on_hover_text("Se abre el instalador verificado cuando cierres MultiCast. Tu configuración se conserva.")
+                                    .on_disabled_hover_text("Detén la emisión y la grabación primero")
+                                    .clicked()
+                                {
+                                    action = Some(2);
+                                }
+                                if ui.button("Más tarde").clicked() {
+                                    action = Some(3);
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Informar de un problema").strong());
+                    ui.label(egui::RichText::new("Se crea un paquete .zip en tu equipo. No se envía nada: tú decides a quién pasarlo.").color(MUTED).size(11.0));
+                    ui.add(egui::TextEdit::multiline(desc).hint_text("¿Qué pasó? ¿Qué estabas haciendo? ¿Se repite?").desired_rows(3).desired_width(f32::INFINITY));
+                    ui.columns(2, |c| {
+                        c[0].label(egui::RichText::new("Incluye:").size(11.0).strong());
+                        for l in crate::report::CONTENTS {
+                            c[0].label(egui::RichText::new(format!("• {l}")).size(11.0));
+                        }
+                        c[1].label(egui::RichText::new("Nunca incluye:").size(11.0).strong());
+                        for l in crate::report::EXCLUDED {
+                            c[1].label(egui::RichText::new(format!("• {l}")).size(11.0));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(info.is_some(), egui::Button::new("📦 Generar paquete de diagnóstico")).clicked() {
+                            gen_pkg = true;
+                        }
+                        if ui.button("📂 Carpeta de registros").clicked() {
+                            let _ = std::process::Command::new("explorer").arg(crate::output::log_dir()).spawn();
+                        }
+                    });
+                    match result {
+                        Some(Ok(p)) => {
+                            ui.colored_label(OK, format!("Paquete creado: {}", p.display()));
+                            if ui.button("Mostrar en la carpeta").clicked() {
+                                let _ = std::process::Command::new("explorer").arg("/select,").arg(p.as_os_str()).spawn();
+                            }
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(LIVE, format!("No se pudo crear: {e}"));
+                        }
+                        None => {}
+                    }
+                });
+                if gen_pkg {
+                    let secrets: Vec<String> = self.shared.lock().cfg.destinations.iter().map(|d| d.key.clone()).filter(|k| !k.is_empty()).collect();
+                    let info_txt = format!("== Sistema ==\n{}\n{}", info.clone().unwrap_or_default(), self.config_summary());
+                    *result = Some(crate::report::build(desc, &info_txt, &secrets).map_err(|e| e.to_string()));
+                }
+                match action {
+                    Some(0) => self.check_updates(Duration::ZERO),
+                    Some(1) => {
+                        if let UpdState::Available(m) = upd {
+                            self.download_update(m);
+                        }
+                    }
+                    Some(2) => {
+                        if let UpdState::Ready(m, p) = upd {
+                            self.install_on_exit = Some((m, p));
+                        }
+                    }
+                    Some(3) => {
+                        self.upd_hidden = true;
+                        keep = false;
+                    }
+                    _ => {}
+                }
             }
             Dialog::Log => {
                 let lines: Vec<_> = self.outputs.log.lock().iter().cloned().collect();
@@ -2869,6 +3183,11 @@ impl eframe::App for App {
                 crate::diag::repaint_cause(c.file, c.line);
             }
         }
+        // cerrar con una emisión o grabación activa: pedir confirmación
+        if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ok && !self.outputs.sessions.is_empty() && self.selftest.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmExit);
+        }
         // solo para probar el reinicio: fallo provocado a los N s de emitir (MCS_CRASH_TEST=N)
         if std::env::var("MCS_RESTARTS").is_err()
             && let Some(n) = std::env::var("MCS_CRASH_TEST").ok().and_then(|v| v.parse::<u64>().ok())
@@ -2897,9 +3216,19 @@ impl eframe::App for App {
         // fin de sesiones de salida
         for e in self.outputs.poll_ended() {
             let name = if e.kind == Kind::Stream { "La transmisión" } else { "La grabación" };
-            if e.expected {
-                let extra = e.file.map(|f| format!(" Archivo: {}", f.display())).unwrap_or_default();
-                self.toast(format!("{name} se detuvo.{extra}"), false);
+            if e.expected && e.kind == Kind::Record {
+                // no se da por guardada hasta comprobar que FFmpeg cerró bien y el archivo tiene datos
+                let size = e.file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len()).unwrap_or(0);
+                match (&e.file, e.code) {
+                    (Some(f), Some(0)) if size > 0 => self.toast(format!("Grabación guardada ({} MB): {}", size >> 20, f.display()), false),
+                    (Some(f), _) if size > 0 => self.toast(
+                        format!("La grabación se cerró con un aviso (código {:?}); el archivo puede estar incompleto pero se puede reproducir: {}", e.code, f.display()),
+                        true,
+                    ),
+                    _ => self.toast("La grabación terminó sin datos: revisa el Registro.".to_string(), true),
+                }
+            } else if e.expected {
+                self.toast(format!("{name} se detuvo."), false);
             } else {
                 let tail: Vec<String> = self.outputs.log.lock().iter().rev().filter(|l| l.level == Level::Error).take(2).map(|l| l.text.clone()).collect();
                 let code = e.code.map(|c| format!(" (código {c})")).unwrap_or_default();
@@ -3026,8 +3355,22 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.outputs.stop_all();
         let _ = self.shared.lock().cfg.save();
+        // esperar a que FFmpeg cierre la grabación (hasta 12 s; a los 10 se fuerza su cierre)
+        let t = Instant::now();
+        while !self.outputs.sessions.is_empty() && t.elapsed() < Duration::from_secs(12) {
+            for e in self.outputs.poll_ended() {
+                crate::output::log_to_file(&format!("[SALIDA] {:?} cerrada al salir (código {:?})", e.kind, e.code));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.sources.lock().stop_all();
         std::thread::sleep(Duration::from_millis(300));
+        if let Some((m, p)) = self.install_on_exit.take() {
+            match crate::update::launch_installer(&p, &m) {
+                Ok(()) => crate::output::log_to_file(&format!("[ACTUALIZACIÓN] se abre el instalador de {}", m.version)),
+                Err(e) => crate::output::log_to_file(&format!("[ACTUALIZACIÓN] {e}")),
+            }
+        }
     }
 }
 

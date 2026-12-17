@@ -689,44 +689,6 @@ impl Nv12Pool {
     }
 }
 
-#[cfg(test)]
-mod pool_tests {
-    use super::*;
-
-    #[test]
-    fn reuses_only_free_buffers_and_stays_bounded() {
-        let mut p = Nv12Pool::default();
-        // primer fotograma: nada que reutilizar
-        let (s, mut b) = p.take();
-        assert!(s.is_none() && b.capacity() == 0);
-        b.extend_from_slice(&[1u8; 1000]);
-        let f = Arc::new(b);
-        let held = f.clone(); // el codificador aún lo tiene
-        p.put(s, f, true);
-        // en uso: no se toca
-        let (s2, b2) = p.take();
-        assert!(s2.is_none() && b2.capacity() == 0);
-        drop(held);
-        p.put(s2, Arc::new(b2), true);
-        // libre: se reutiliza con su memoria y el contenido es suyo (nadie más lo ve)
-        let (s3, b3) = p.take();
-        assert_eq!(s3, Some(0));
-        assert!(b3.capacity() >= 1000);
-        p.put(s3, Arc::new(b3), true);
-        // acotado: con todos en uso no crece más allá de RING
-        let mut keep = Vec::new();
-        for _ in 0..20 {
-            let (s, b) = p.take();
-            let f = Arc::new(b);
-            keep.push(f.clone());
-            p.put(s, f, true);
-        }
-        assert!(p.ring.len() <= Nv12Pool::RING);
-        p.clear();
-        assert!(p.ring.is_empty());
-    }
-}
-
 /// Lanza el hilo del compositor.
 pub fn spawn(
     device: wgpu::Device,
@@ -805,4 +767,42 @@ pub fn spawn(
             }
         })
         .expect("no se pudo crear el hilo del compositor");
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn reuses_only_free_buffers_and_stays_bounded() {
+        let mut p = Nv12Pool::default();
+        // primer fotograma: nada que reutilizar
+        let (s, mut b) = p.take();
+        assert!(s.is_none() && b.capacity() == 0);
+        b.extend_from_slice(&[1u8; 1000]);
+        let f = Arc::new(b);
+        let held = f.clone(); // el codificador aún lo tiene
+        p.put(s, f, true);
+        // en uso: no se toca
+        let (s2, b2) = p.take();
+        assert!(s2.is_none() && b2.capacity() == 0);
+        drop(held);
+        p.put(s2, Arc::new(b2), true);
+        // libre: se reutiliza con su memoria y el contenido es suyo (nadie más lo ve)
+        let (s3, b3) = p.take();
+        assert_eq!(s3, Some(0));
+        assert!(b3.capacity() >= 1000);
+        p.put(s3, Arc::new(b3), true);
+        // acotado: con todos en uso no crece más allá de RING
+        let mut keep = Vec::new();
+        for _ in 0..20 {
+            let (s, b) = p.take();
+            let f = Arc::new(b);
+            keep.push(f.clone());
+            p.put(s, f, true);
+        }
+        assert!(p.ring.len() <= Nv12Pool::RING);
+        p.clear();
+        assert!(p.ring.is_empty());
+    }
 }

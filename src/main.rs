@@ -14,11 +14,13 @@ mod hotkeys;
 mod obsimport;
 mod output;
 mod procaudio;
+mod report;
 mod rtmp;
 mod selftest;
 mod sources;
 mod state;
 mod stinger;
+mod update;
 
 use eframe::egui;
 
@@ -66,6 +68,8 @@ fn main() -> eframe::Result {
         restart_if_live();
     }));
     output::log_to_file(&format!("===== MultiCast Studio {} iniciado =====", env!("CARGO_PKG_VERSION")));
+    // el instalador espera a que no exista este mutex para no reemplazar el ejecutable en uso
+    let _app_mutex = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("MultiCastStudioApp")) };
     diag::name_thread("interfaz");
     if diag::legacy() {
         output::log_to_file("[DIAGNÓSTICO] MCS_PERF_LEGACY=1: optimizaciones de rendimiento desactivadas (comparación A/B)");

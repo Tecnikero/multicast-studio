@@ -1,0 +1,3 @@
+# El ejecutable no depende de VCRUNTIME140.dll (Visual C++ Redistributable): CRT enlazado estático.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

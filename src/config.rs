@@ -261,6 +261,10 @@ pub struct Destination {
     #[serde(default)]
     pub key_enc: String,
     pub enabled: bool,
+    /// La clave cifrada no se pudo descifrar (config copiada de otro usuario o equipo): se
+    /// conserva `key_enc` tal cual al guardar hasta que el usuario escriba una clave nueva.
+    #[serde(skip)]
+    pub key_unreadable: bool,
 }
 
 impl Destination {
@@ -273,6 +277,7 @@ impl Destination {
             key: String::new(),
             key_enc: String::new(),
             enabled: false,
+            key_unreadable: false,
         }
     }
     /// URL completa servidor/clave.
@@ -333,6 +338,8 @@ pub enum Transition {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Buscar actualizaciones al iniciar (solo consulta el canal de versiones; no envía datos).
+    pub update_check: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -372,6 +379,7 @@ impl Default for Settings {
             stinger_point_ms: 500,
             preview_fps: 30,
             transition_ms: 300,
+            update_check: true,
         }
     }
 }
@@ -639,10 +647,20 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut cfg: Config = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let path = Self::path();
+        let mut cfg: Config = match std::fs::read_to_string(&path) {
+            Err(_) => Config::default(), // primera vez
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(c) => c,
+                Err(e) => {
+                    // nunca sobrescribir una configuración que no se pudo leer: se aparta una copia
+                    let bak = path.with_extension(format!("json.ilegible-{}", crate::output::timestamp().replace(' ', "_")));
+                    let _ = std::fs::copy(&path, &bak);
+                    crate::output::log_to_file(&format!("[CONFIG] no se pudo leer la configuración ({e}); copia guardada en {}", bak.display()));
+                    Config::default()
+                }
+            },
+        };
         if cfg.scenes.is_empty() {
             cfg = Config::default();
         }
@@ -650,7 +668,14 @@ impl Config {
             cfg.active_scene = cfg.scenes[0].id;
         }
         for d in &mut cfg.destinations {
-            d.key = dpapi::decrypt_hex(&d.key_enc).unwrap_or_default();
+            match dpapi::decrypt_hex(&d.key_enc) {
+                Some(k) => d.key = k,
+                None if !d.key_enc.is_empty() => {
+                    d.key_unreadable = true;
+                    crate::output::log_to_file(&format!("[CONFIG] la clave del destino \"{}\" no se puede descifrar con este usuario de Windows: escríbela de nuevo (la cifrada se conserva)", d.name));
+                }
+                None => {}
+            }
         }
         cfg.layout.fix();
         cfg
@@ -659,6 +684,9 @@ impl Config {
     pub fn save(&self) -> anyhow::Result<()> {
         let mut copy = self.clone();
         for d in &mut copy.destinations {
+            if d.key.is_empty() && d.key_unreadable {
+                continue; // conservar la cifrada que no se pudo leer
+            }
             d.key_enc = if d.key.is_empty() { String::new() } else { dpapi::encrypt_hex(&d.key)? };
         }
         let path = Self::path();

@@ -1,0 +1,43 @@
+# Lista de verificación antes de distribuir la beta
+
+Cada punto necesita evidencia (salida de comando, captura o archivo).
+
+## Código y compilación
+- [ ] `git status` limpio; commit identificado (hash) y rama.
+- [ ] Versión coherente en `Cargo.toml`, `assets/app.rc`, instalador y `CHANGELOG_BETA.md`.
+- [ ] `cargo check` sin avisos nuevos · `cargo clippy` sin avisos nuevos · `cargo test` y pruebas `--ignored` de red pasan.
+- [ ] Compilación **release** (`lto = "fat"`, `opt-level = 3`); nunca depuración.
+- [ ] El ejecutable no depende de `VCRUNTIME140.dll`.
+- [ ] Diagnóstico de rendimiento apagado por defecto (`MCS_DIAG` sin definir).
+
+## Seguridad
+- [ ] Búsqueda de secretos en el diff (claves, tokens, rutas personales).
+- [ ] La clave privada de firma **no** está en el repositorio ni en `dist\`, y tiene copia de seguridad.
+- [ ] `assets/update_pubkey.hex` coincide con la clave privada que se usará.
+- [ ] Generar un paquete de diagnóstico con un perfil de prueba y revisar a mano que no tenga secretos.
+
+## Artefactos
+- [ ] `MultiCastStudio-<versión>-Setup.exe` y `-portable.exe` generados desde el mismo commit.
+- [ ] SHA-256 de cada artefacto anotado (`Get-FileHash -Algorithm SHA256`).
+- [ ] `latest.json` firmado con `firmar_version` y verificado por la app (en un canal de pruebas).
+- [ ] (Recomendado) instalador firmado con Authenticode.
+
+## Instalación (máquina limpia, Windows 10 y 11)
+- [ ] Instalación inicial sin administrador; accesos directos; entrada en «Aplicaciones instaladas» con nombre, versión y editor.
+- [ ] Aviso si falta WebView2; aviso en la app si falta FFmpeg.
+- [ ] Actualización desde la versión anterior: una sola entrada, configuración conservada.
+- [ ] El instalador se niega con MultiCast abierto.
+- [ ] Desinstalación: sin programa ni accesos directos; `%APPDATA%\MultiCastStudio` conservado.
+
+## Funcional
+- [ ] Grabación de 30 y 60 min; emisión a uno y dos destinos locales; las dos a la vez.
+- [ ] Cambios de escena repetidos; iniciar y detener repetido.
+- [ ] Corte de conexión (reconexión) y fallo de FFmpeg.
+- [ ] Memoria estable en la prueba larga.
+- [ ] Prueba manual con una plataforma real (cuenta del responsable, con autorización).
+
+## Distribución
+- [ ] Canal elegido y autorizado (UPDATES.md); sin tokens en el código.
+- [ ] Notas de versión y KNOWN_ISSUES revisados.
+- [ ] Instrucciones para testers: instalar, FFmpeg, cómo enviar un paquete de diagnóstico.
+- [ ] Autorización explícita para publicar.

@@ -17,13 +17,17 @@ pub struct SelfTest {
     camera: Option<u64>,
     text: Option<u64>,
     obs: bool,
+    /// Modo ciclos (MCS_SELFTEST_CYCLES=N): N veces iniciar emisión + grabación, cambiar de escena
+    /// varias veces y detener.
+    cycles: Option<(u32, u32, Instant)>,
+    mem0: u64,
 }
 
 impl SelfTest {
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var("MCS_SELFTEST_DIR").ok()?);
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Self { dir, start: Instant::now(), step: 0, media: None, camera: None, text: None, obs: std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("obs") })
+        Some(Self { dir, start: Instant::now(), step: 0, media: None, camera: None, text: None, obs: std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("obs"), cycles: None, mem0: 0 })
     }
 
     fn log(&self, msg: impl AsRef<str>) {
@@ -210,6 +214,12 @@ impl SelfTest {
 
     /// Prueba de la fase 3: importa la colección real de OBS (solo lectura), emite a archivos.
     fn tick_obs(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
+        if self.step == 1
+            && let Some(n) = std::env::var("MCS_SELFTEST_CYCLES").ok().and_then(|v| v.parse::<u32>().ok())
+        {
+            let (i, done, t0) = *self.cycles.get_or_insert((0, 0, Instant::now()));
+            return self.tick_cycles(app, ctx, n, i, done, t0);
+        }
         let mut t = self.start.elapsed().as_secs_f32();
         if self.step >= 1 {
             // tiempo extra en reposo tras importar (para medir consumo)
@@ -337,6 +347,69 @@ fn webview_mb() -> String {
         pid = std::process::id()
     );
     std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+impl SelfTest {
+    fn tick_cycles(&mut self, app: &mut App, ctx: &egui::Context, n: u32, i: u32, phase: u32, t0: Instant) -> bool {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let t = t0.elapsed().as_secs_f32();
+        let next = |s: &mut Self, ph: u32| s.cycles = Some((i, ph, t0));
+        if i == n {
+            if t > 4.0 {
+                let (mut mkv, mut flv, mut empty) = (0, 0, 0);
+                for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    mkv += name.ends_with(".mkv") as u32;
+                    flv += name.ends_with(".flv") as u32;
+                    empty += (len == 0) as u32;
+                }
+                self.log(format!("ciclos {n}: grabaciones {mkv} · archivos de emisión {flv} · vacíos {empty}"));
+                self.log(format!("memoria: al empezar {} MB, al terminar {} MB", self.mem0, working_set_mb()));
+                for l in app.log_lines().iter().filter(|l| l.contains("rror") || l.contains("inesperad")).take(10) {
+                    self.log(format!("log: {l}"));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return true;
+            }
+            return false;
+        }
+        match phase {
+            0 => {
+                if i == 0 {
+                    self.mem0 = working_set_mb();
+                }
+                {
+                    let mut s = app_shared(app).lock();
+                    let mut d = self.file_destinations();
+                    for x in &mut d {
+                        x.key = x.key.replace(".flv", &format!("_{i:02}.flv"));
+                    }
+                    s.cfg.destinations = d;
+                }
+                app.start_output(Kind::Stream);
+                app.start_output(Kind::Record);
+                next(self, 1);
+            }
+            1..=4 if t > 1.5 + phase as f32 * 0.6 => {
+                let scene = if phase % 2 == 1 { "Escritorio" } else { "Charlando - Sin cámara" };
+                if !app.switch_scene_named(scene) {
+                    self.log(format!("ciclo {i}: no existe la escena «{scene}»"));
+                }
+                next(self, phase + 1);
+            }
+            5 if t > 5.0 => {
+                app.outputs_stop_all();
+                next(self, 6);
+            }
+            6 if t > 7.5 => {
+                self.log(format!("ciclo {} de {n} hecho · {}", i + 1, app.output_debug().chars().take(120).collect::<String>()));
+                self.cycles = Some((i + 1, 0, Instant::now()));
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
 fn app_shared(app: &App) -> &crate::state::SharedRef {

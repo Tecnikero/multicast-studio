@@ -1,0 +1,16 @@
+MultiCast Studio — BETA CERRADA
+
+Esta es una versión de prueba para un grupo reducido de usuarios. Puede tener errores.
+
+Antes de usarla en un directo importante:
+- Haz una grabación o emisión de prueba.
+- Si algo falla, abre "ℹ Acerca de" → "Generar paquete de diagnóstico" y envíanos el .zip.
+  El paquete se crea en tu equipo, no se envía nada solo, y no incluye tus claves.
+
+Requisitos:
+- Windows 10 (1809 o posterior) u 11, 64 bits.
+- FFmpeg (si no viene incluido): winget install Gyan.FFmpeg
+- Microsoft Edge WebView2 Runtime (viene con Windows 11 y con Edge en Windows 10).
+
+Tu configuración y tus escenas se guardan en %APPDATA%\MultiCastStudio y se conservan al
+actualizar o desinstalar.

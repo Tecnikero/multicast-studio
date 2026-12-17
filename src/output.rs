@@ -285,6 +285,48 @@ fn audio_args(s: &Settings) -> Vec<String> {
     ["-c:a", "aac", "-b:a", &format!("{}k", s.audio_bitrate), "-ar", "48000", "-ac", "2"].iter().map(|x| x.to_string()).collect()
 }
 
+/// Bytes libres para el usuario en la unidad de `dir`.
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w: Vec<u16> = dir.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(windows::core::PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// Por debajo de esto no se empieza a grabar; durante la grabación se cierra el archivo bien.
+pub const MIN_FREE_START: u64 = 1 << 30; // 1 GB
+pub const MIN_FREE_RUNNING: u64 = 300 << 20; // 300 MB
+
+/// Comprueba la carpeta de grabaciones (existe o se puede crear, se puede escribir, hay
+/// espacio) y devuelve un nombre de archivo que no existe todavía.
+pub fn prepare_recording(dir: &std::path::Path, ext: &str) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("No se puede usar la carpeta de grabaciones «{}»: {e}. Elige otra en Ajustes.", dir.display()))?;
+    let probe = dir.join(format!(".multicast-prueba-{}.tmp", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut f| f.write_all(b"ok"))
+        .map_err(|e| anyhow::anyhow!("No se puede escribir en la carpeta de grabaciones «{}» ({e}). Elige otra en Ajustes.", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    if let Some(free) = free_space(dir) {
+        anyhow::ensure!(
+            free >= MIN_FREE_START,
+            "Queda muy poco espacio en el disco de las grabaciones ({} MB libres; hace falta al menos 1 GB). Libera espacio o elige otra carpeta.",
+            free >> 20
+        );
+    }
+    let stamp = timestamp();
+    let mut path = dir.join(format!("MultiCast {stamp}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("MultiCast {stamp} ({n}).{ext}"));
+        n += 1;
+    }
+    Ok(path)
+}
+
 fn mask(line: &str, secrets: &[String]) -> String {
     let mut l = line.to_string();
     for s in secrets {
@@ -538,15 +580,13 @@ impl OutputManager {
                 args.push(slaves.join("|"));
             }
             Kind::Record => {
-                std::fs::create_dir_all(&s.record_path)?;
-                let stamp = timestamp();
                 let ext = if s.record_mkv { "mkv" } else { "mp4" };
-                let path = s.record_path.join(format!("MultiCast {stamp}.{ext}"));
+                let path = prepare_recording(&s.record_path, ext)?;
                 args.extend(["-bsf:a", "aac_adtstoasc"].map(String::from));
                 if !s.record_mkv {
                     args.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"].map(String::from));
                 }
-                args.push("-y".into());
+                args.push("-n".into()); // nunca sobrescribir un archivo existente
                 args.push(path.to_string_lossy().into_owned());
                 file = Some(path);
             }
@@ -651,8 +691,10 @@ impl OutputManager {
             let enc = enc_stats.clone();
             let guard = alive;
             let native = !feeds.is_empty();
+            let rec_dir = file.as_ref().and_then(|f| f.parent().map(|p| p.to_path_buf()));
             std::thread::spawn(move || {
                 crate::diag::name_thread("salida-sesion");
+                let mut disk_check = Instant::now();
                 let _guard = guard;
                 let mut stdin = stdin;
                 let mut feeds = feeds;
@@ -666,6 +708,20 @@ impl OutputManager {
                 let (mut gop_bytes, mut gop_start) = (0usize, None::<i64>);
                 while let Ok(f) = rx.recv() {
                     crate::diag::queue(crate::diag::Stage::SalidaSesion, rx.len());
+                    // disco casi lleno: cerrar el archivo bien (FFmpeg lo finaliza) antes de que falle
+                    if let Some(dir) = &rec_dir
+                        && stdin.is_some()
+                        && disk_check.elapsed().as_secs() >= 5
+                    {
+                        disk_check = Instant::now();
+                        if free_space(dir).is_some_and(|f| f < MIN_FREE_RUNNING) {
+                            push_line(&log, "GRABACIÓN", Level::Error, "Disco casi lleno (menos de 300 MB): se detiene la grabación para no perder el archivo");
+                            stdin = None;
+                            if feeds.is_empty() {
+                                break; // grabación: sin nada más que hacer, la sesión termina
+                            }
+                        }
+                    }
                     let tw = crate::diag::now();
                     if let Some(si) = stdin.as_mut()
                         && si.write_all(&f).is_err()
@@ -904,8 +960,11 @@ fn run_destination(
             Err(e) => {
                 errs.lock().insert(id);
                 fails += 1;
-                if fails >= MAX_FAILS {
-                    say(Level::Error, format!("{e}. Se deja de reintentar tras {fails} intentos."));
+                // clave o permiso rechazados: reintentar 30 veces no lo arregla
+                let auth = e.contains("rechazó") || e.contains("clave de transmisión");
+                if fails >= MAX_FAILS || (auth && fails >= 3) {
+                    let why = if auth { " Revisa la clave de transmisión de este destino." } else { "" };
+                    say(Level::Error, format!("{e}. Se deja de reintentar tras {fails} intentos.{why}"));
                     return;
                 }
                 let secs = [2, 4, 8, 15][(fails as usize - 1).min(3)];
@@ -1768,5 +1827,29 @@ mod tls_tests {
         let (p, e) = probe(&bin, &out);
         println!("rtmps: {p} errores: {e}");
         assert!(p.contains("h264") && p.contains("aac") && e.trim().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod beta_tests {
+    use super::*;
+
+    #[test]
+    fn recording_names_never_overwrite_and_bad_folders_fail() {
+        let dir = std::env::temp_dir().join(format!("mcs_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = prepare_recording(&dir, "mkv").unwrap();
+        std::fs::write(&a, b"x").unwrap();
+        let b = prepare_recording(&dir, "mkv").unwrap();
+        assert_ne!(a, b, "un archivo existente no se reutiliza");
+        assert!(!b.exists());
+        // ninguna sonda queda en la carpeta
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // ruta no válida (un archivo en lugar de carpeta)
+        assert!(prepare_recording(&a, "mkv").is_err());
+        // unidad inexistente
+        assert!(prepare_recording(std::path::Path::new("Q:\\no\\existe\\mcs"), "mkv").is_err() || std::path::Path::new("Q:\\").exists());
+        assert!(free_space(&dir).is_some_and(|f| f > 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

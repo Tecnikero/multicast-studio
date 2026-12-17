@@ -1,0 +1,12 @@
+MultiCast Studio se distribuye bajo la licencia MIT (ver LICENSE.txt).
+
+Componentes de terceros usados en tiempo de ejecución (NO incluidos en este instalador salvo que se indique):
+
+- FFmpeg (https://ffmpeg.org): programa independiente que MultiCast ejecuta como proceso aparte
+  para codificar audio y vídeo. Licencia LGPL 2.1+ o GPL 2/3 según la compilación.
+  Si este instalador incluye ffmpeg.exe, su licencia y la dirección de su código fuente están en
+  FFMPEG_LICENCIA.txt.
+- Microsoft Edge WebView2 Runtime: componente de Windows distribuido por Microsoft.
+
+Las bibliotecas Rust enlazadas en el ejecutable y sus licencias (MIT / Apache-2.0 / BSD / Zlib /
+ISC y similares) se listan en el repositorio del proyecto (Cargo.lock).
