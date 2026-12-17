@@ -52,7 +52,7 @@ default_acls as (
 roles as (
   -- sin contraseñas: solo atributos y pertenencias
   select r.rolname || ':' || r.rolsuper || r.rolinherit || r.rolcreaterole || r.rolcreatedb || r.rolcanlogin || r.rolbypassrls
-         || ':' || coalesce((select string_agg(g.rolname, ',' order by g.rolname) from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = r.oid), '') as d
+         || ':' || coalesce((select string_agg(g.rolname, ',' order by g.rolname) from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = r.oid and g.rolname <> (select role_name from excl)), '') as d
   from pg_roles r where r.rolname <> (select role_name from excl)
 ),
 extensions as (

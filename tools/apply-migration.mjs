@@ -51,6 +51,7 @@ async function checksAfterApply(client) {
   if (fnPublic.length) problems.push(`funciones ejecutables por PUBLIC: ${fnPublic.map((r) => r.proname).join(", ")}`);
   const tablesForRole = await q(`select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
       where c.relkind in ('r', 'v', 'm', 'p') and n.nspname not in ('pg_catalog', 'information_schema')
+        and has_schema_privilege('multicast_beta_api', n.oid, 'usage')
         and has_table_privilege('multicast_beta_api', c.oid, 'select,insert,update,delete')`);
   if (tablesForRole.length) problems.push(`multicast_beta_api puede tocar tablas directamente: ${tablesForRole.map((r) => r.relname).join(", ")}`);
   // lo que PUBLIC tenga (p. ej. una función de TecniLauncher sin REVOKE ... FROM PUBLIC) lo tendría también el rol
