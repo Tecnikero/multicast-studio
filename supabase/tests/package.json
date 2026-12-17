@@ -1,0 +1,8 @@
+{
+  "name": "multicast-beta-tests",
+  "private": true,
+  "type": "module",
+  "description": "Pruebas aisladas del sistema de invitaciones (Postgres embebido PGlite, sin Supabase real)",
+  "scripts": { "test": "node --test" },
+  "devDependencies": { "@electric-sql/pglite": "^0.3.0" }
+}

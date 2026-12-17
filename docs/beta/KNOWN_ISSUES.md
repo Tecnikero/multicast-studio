@@ -38,3 +38,10 @@
 ## Interfaz
 - Textos solo en español.
 - «Más tarde» en una actualización la oculta solo hasta el próximo inicio.
+
+## Acceso por invitación
+- La revocación no es inmediata para equipos sin conexión: el acceso dura hasta que caduque la
+  autorización (máx. 30 días desde la última renovación). Ver ACCESS_SYSTEM.md.
+- Reinstalar Windows o borrar `%APPDATA%\MultiCastStudio` exige volver a activar (consume otra
+  plaza del código; el administrador puede liberar la anterior).
+- Al ser software MIT, quien recompile puede quitar la comprobación: es control de acceso, no DRM.

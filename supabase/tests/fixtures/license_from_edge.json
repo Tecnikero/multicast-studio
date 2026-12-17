@@ -1,0 +1,8 @@
+{
+  "pubkey": "a773b2d4af5edcf15c8510645066dfe3bb27eb80eb58efb8007774ddc7926e4b",
+  "installation_id": "0720434442c5c1304c48f7ffcb97420ad34763403a8c119c2e7df3fb2c950a32",
+  "license": {
+    "datos": "{\"v\":1,\"id\":\"c7b8d3fd-a281-47de-845f-4607bb010e90\",\"activation\":\"bd7aa480-0e8f-4029-ae6d-eca86c277aee\",\"install\":\"338ab8af591e0e58b93cdd2a98d1d74422ea5213d04b9bd65cfa9c546b0e5677\",\"product\":\"multicast-studio\",\"scope\":\"beta\",\"iat\":1797472097,\"renew_after\":1798076897,\"exp\":1800064097}",
+    "firma": "4a7e9260a32e3f9247f94514a3c30a85392bc16c3775ba77fb67a91f72be6b1920611714bddef9d91ab948c8daa93996918d3cbdbbf3e9fe93d2e8c36c0aa40f"
+  }
+}

@@ -61,6 +61,94 @@ pub enum UpdState {
     Error(String),
 }
 
+/// Acceso a la beta por invitación (crate::access).
+pub struct AccessUi {
+    /// El sistema está configurado en esta compilación.
+    enabled: bool,
+    valid: Option<crate::access::License>,
+    reason: crate::access::LicErr,
+    code: String,
+    busy: bool,
+    result: Arc<Mutex<Option<Result<crate::access::License, crate::access::ApiErr>>>>,
+    error: Option<String>,
+    online: Arc<Mutex<Option<bool>>>,
+    /// Solo depuración: código para la prueba automática de la pantalla (MCS_TEST_ACCESS_CODE).
+    test_code: Option<String>,
+}
+
+impl AccessUi {
+    fn new() -> Self {
+        use crate::access::*;
+        let cfg = config();
+        let mut a = Self {
+            enabled: cfg.enabled(),
+            valid: None,
+            reason: LicErr::Missing,
+            code: String::new(),
+            busy: false,
+            result: Arc::new(Mutex::new(None)),
+            error: None,
+            online: Arc::new(Mutex::new(None)),
+            test_code: if cfg!(debug_assertions) { std::env::var("MCS_TEST_ACCESS_CODE").ok() } else { None },
+        };
+        if !a.enabled {
+            return a;
+        }
+        let dir = data_dir();
+        let now = now_secs();
+        match installation_id(&dir).map_err(|_| LicErr::Corrupt).and_then(|id| load(&dir, &cfg.pubkey().unwrap_or_default(), &id, now)) {
+            Ok(l) => {
+                crate::output::log_to_file(&format!("[ACCESO] beta activada (caduca en {} días)", l.days_left(now)));
+                if l.needs_renewal(now) {
+                    // en segundo plano; sin conexión no pasa nada hasta que caduque
+                    let act = l.activation.clone();
+                    std::thread::spawn(move || match renew(config(), &data_dir(), &act) {
+                        Ok(l) => crate::output::log_to_file(&format!("[ACCESO] autorización renovada (caduca en {} días)", l.days_left(now_secs()))),
+                        Err(ApiErr::Revoked) => crate::output::log_to_file("[ACCESO] el servidor indica que el acceso fue retirado: termina al cerrar la app"),
+                        Err(e) => crate::output::log_to_file(&format!("[ACCESO] no se pudo renovar ahora ({e:?}); se reintentará")),
+                    });
+                }
+                a.valid = Some(l);
+            }
+            Err(e) => {
+                let why = match &e {
+                    LicErr::Expired(_) => "caducada".to_string(),
+                    other => format!("{other:?}"),
+                };
+                crate::output::log_to_file(&format!("[ACCESO] sin autorización válida: {why}"));
+                a.reason = e;
+                a.ping();
+            }
+        }
+        a
+    }
+
+    fn ping(&self) {
+        let online = self.online.clone();
+        *online.lock() = None;
+        std::thread::spawn(move || *online.lock() = Some(crate::access::ping(crate::access::config())));
+    }
+
+    /// `renew_activation`: renovar una autorización caducada en vez de canjear un código.
+    fn start(&mut self, renew_activation: Option<String>) {
+        self.busy = true;
+        self.error = None;
+        let (slot, code) = (self.result.clone(), self.code.clone());
+        std::thread::spawn(move || {
+            let (cfg, dir) = (crate::access::config(), crate::access::data_dir());
+            let r = match renew_activation {
+                Some(a) => crate::access::renew(cfg, &dir, &a),
+                None => crate::access::activate(cfg, &dir, &code),
+            };
+            *slot.lock() = Some(r);
+        });
+    }
+
+    pub fn allowed(&self) -> bool {
+        !self.enabled || self.valid.is_some()
+    }
+}
+
 const RELEASE_NOTES: &str = include_str!("../docs/beta/CHANGELOG_BETA.md");
 
 enum AddStep {
@@ -142,6 +230,7 @@ pub struct App {
     sysinfo: Arc<Mutex<Option<String>>>,
     gpu_name: String,
     exit_ok: bool,
+    access: AccessUi,
     /// Atajo que se está asignando (esperando la tecla).
     hk_capture: Option<HotkeyAction>,
     hk_probe: crate::hotkeys::KeyProbe,
@@ -250,6 +339,7 @@ impl App {
                 format!("{} ({:?}, controlador {})", i.name, i.backend, i.driver_info)
             },
             exit_ok: false,
+            access: AccessUi::new(),
             hk_capture: None,
             hk_probe: Default::default(),
             dock_rects: Vec::new(),
@@ -317,6 +407,144 @@ impl App {
             };
             *upd.lock() = new;
         });
+    }
+
+    fn activation_screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let done = self.access.result.lock().take();
+        if let Some(r) = done {
+            self.access.busy = false;
+            match r {
+                Ok(l) => {
+                    crate::output::log_to_file(&format!("[ACCESO] beta activada en esta instalación (caduca en {} días)", l.days_left(crate::access::now_secs())));
+                    self.access.code.clear();
+                    self.access.valid = Some(l);
+                    self.toast("Beta activada. ¡Bienvenido a MultiCast Studio!", false);
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    crate::output::log_to_file(&format!("[ACCESO] activación fallida: {e:?}"));
+                    *self.access.online.lock() = Some(!matches!(e, crate::access::ApiErr::Offline | crate::access::ApiErr::Unavailable));
+                    self.access.error = Some(e.message().to_string());
+                }
+            }
+        }
+        if let Some(code) = self.access.test_code.take() {
+            self.access.code = code;
+            self.access.start(None);
+        }
+        if self.access.busy || self.access.online.lock().is_none() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        let expired = match &self.access.reason {
+            crate::access::LicErr::Expired(l) => Some(l.activation.clone()),
+            _ => None,
+        };
+        let online = *self.access.online.lock();
+        let upd = self.upd.lock().clone();
+        let mut go: Option<Option<String>> = None;
+        let mut retry = false;
+        let mut upd_action = 0u8;
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.18).max(20.0));
+                ui.label(egui::RichText::new("MULTICAST STUDIO BETA").size(12.0).color(ACCENT).strong());
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Bienvenido a MultiCast Studio Beta").size(24.0).strong());
+                ui.add_space(6.0);
+                ui.label("Esta versión está disponible mediante invitación.");
+                ui.label("Introduce tu código para comenzar.");
+                if !matches!(self.access.reason, crate::access::LicErr::Missing) {
+                    ui.add_space(8.0);
+                    ui.colored_label(Color32::from_rgb(245, 166, 35), self.access.reason.message());
+                }
+                ui.add_space(14.0);
+                let edit = ui.add_enabled(
+                    !self.access.busy,
+                    egui::TextEdit::singleline(&mut self.access.code).hint_text("MCS-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX").desired_width(380.0).font(egui::TextStyle::Monospace),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let w = if expired.is_some() { 300.0 } else { 160.0 };
+                    ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                    let can = !self.access.busy && self.access.code.trim().len() >= 10;
+                    let b = egui::Button::new(egui::RichText::new("Activar beta").strong().color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(150.0, 32.0));
+                    if ui.add_enabled(can, b).clicked() || (enter && can) {
+                        go = Some(None);
+                    }
+                    if let Some(act) = &expired
+                        && ui.add_enabled(!self.access.busy, egui::Button::new("Renovar").min_size(Vec2::new(120.0, 32.0))).clicked()
+                    {
+                        go = Some(Some(act.clone()));
+                    }
+                });
+                ui.add_space(8.0);
+                if self.access.busy {
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 160.0).max(0.0) / 2.0);
+                        ui.spinner();
+                        ui.label("Comprobando el código…");
+                    });
+                } else if let Some(e) = &self.access.error {
+                    ui.colored_label(LIVE, e);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
+                    let (dot, txt) = match online {
+                        None => (MUTED, "Comprobando la conexión…"),
+                        Some(true) => (OK, "Servicio de activación disponible"),
+                        Some(false) => (LIVE, "Sin conexión con el servicio"),
+                    };
+                    ui.label(egui::RichText::new("●").color(dot));
+                    ui.label(egui::RichText::new(txt).size(12.0).color(MUTED));
+                    if online == Some(false) && ui.small_button("Reintentar").clicked() {
+                        retry = true;
+                    }
+                });
+                ui.add_space(16.0);
+                let info = &crate::access::config().request_info;
+                if !info.is_empty() {
+                    ui.label(egui::RichText::new(info).size(12.0).color(MUTED));
+                }
+                ui.label(egui::RichText::new("Tras activar, MultiCast funciona sin conexión. Tus escenas y ajustes no se modifican.").size(11.0).color(MUTED));
+                ui.add_space(18.0);
+                ui.label(egui::RichText::new(format!("Versión {}", crate::update::CURRENT)).size(11.0).color(MUTED));
+                // las actualizaciones (incluidas las de seguridad) no dependen de la activación
+                match &upd {
+                    UpdState::Available(m) => {
+                        if ui.button(format!("⬇ Descargar la actualización {} (verificada)", m.version)).clicked() {
+                            upd_action = 1;
+                        }
+                    }
+                    UpdState::Downloading(m, d) => {
+                        let p = d.load(std::sync::atomic::Ordering::Relaxed) as f32 / m.size.max(1) as f32;
+                        ui.add(egui::ProgressBar::new(p).desired_width(240.0).show_percentage());
+                    }
+                    UpdState::Ready(m, _) => {
+                        if self.install_on_exit.is_some() {
+                            ui.label(format!("La actualización {} se instalará al cerrar.", m.version));
+                        } else if ui.button(format!("Instalar {} al cerrar", m.version)).clicked() {
+                            upd_action = 2;
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+        if let Some(r) = go {
+            self.access.start(r);
+        }
+        if retry {
+            self.access.ping();
+        }
+        match (upd_action, upd) {
+            (1, UpdState::Available(m)) => self.download_update(m),
+            (2, UpdState::Ready(m, p)) => self.install_on_exit = Some((m, p)),
+            _ => {}
+        }
     }
 
     fn open_about(&mut self) {
@@ -629,6 +857,10 @@ impl App {
     }
 
     pub fn start_output(&mut self, kind: Kind) {
+        if !self.access.allowed() {
+            self.toast("Activa la beta con tu código de invitación para emitir o grabar.", true);
+            return;
+        }
         // si el codificador elegido no funciona en este equipo (p. ej. driver NVIDIA antiguo), usar
         // el mejor que sí funcione en vez de fallar
         let fallback = {
@@ -2525,6 +2757,14 @@ impl App {
                         ui.label(egui::RichText::new("BETA CERRADA").color(Color32::from_rgb(245, 166, 35)).strong());
                     });
                     ui.label(egui::RichText::new("Versión de prueba: puede tener errores. Licencia MIT. FFmpeg es un programa aparte (LGPL/GPL).").color(MUTED).size(11.0));
+                    let acc = if !self.access.enabled {
+                        "Acceso por invitación: no configurado en esta compilación".to_string()
+                    } else if let Some(l) = &self.access.valid {
+                        format!("Beta activada · la autorización caduca en {} días (se renueva sola con conexión)", l.days_left(crate::access::now_secs()))
+                    } else {
+                        "Beta sin activar".to_string()
+                    };
+                    ui.label(egui::RichText::new(acc).color(MUTED).size(11.0));
                     ui.add_space(6.0);
                     egui::CollapsingHeader::new("Información técnica").default_open(false).show(ui, |ui| {
                         ui.label(egui::RichText::new(info.clone().unwrap_or_else(|| "Calculando…".into())).monospace().size(11.0));
@@ -3187,6 +3427,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ok && !self.outputs.sessions.is_empty() && self.selftest.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmExit);
+        }
+        // beta por invitación: sin autorización válida solo se muestra la pantalla de activación
+        if !self.access.allowed() {
+            self.activation_screen(ui);
+            return;
         }
         // solo para probar el reinicio: fallo provocado a los N s de emitir (MCS_CRASH_TEST=N)
         if std::env::var("MCS_RESTARTS").is_err()

@@ -14,6 +14,7 @@ mod hotkeys;
 mod obsimport;
 mod output;
 mod procaudio;
+mod access;
 mod report;
 mod rtmp;
 mod selftest;

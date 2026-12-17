@@ -1,0 +1,10 @@
+# Fragmento de configuración de Supabase CLI para las funciones de la beta de MultiCast Studio.
+# Si se despliega en un proyecto existente, copiar estas secciones a su config.toml.
+
+[functions.multicast-beta-activate]
+# pública: el cliente no envía ninguna clave de Supabase
+verify_jwt = false
+
+[functions.multicast-beta-admin]
+# exige el JWT de un usuario de Supabase Auth (y además debe estar en multicast_beta_admins)
+verify_jwt = true

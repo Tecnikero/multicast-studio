@@ -16,6 +16,15 @@ Cada punto necesita evidencia (salida de comando, captura o archivo).
 - [ ] `assets/update_pubkey.hex` coincide con la clave privada que se usará.
 - [ ] Generar un paquete de diagnóstico con un perfil de prueba y revisar a mano que no tenga secretos.
 
+## Acceso por invitación (ACCESS_SYSTEM.md)
+- [ ] Migración aplicada y funciones desplegadas **en el proyecto autorizado** (no en TecniLauncher sin autorización expresa).
+- [ ] Secretos `MCS_LICENSE_SEED_HEX` y `MCS_LICENSE_PUBKEY_HEX` fijados; par de claves distinto del de actualizaciones y con copia de seguridad.
+- [ ] `assets/beta_access.json` con `endpoint` (https) y `license_pubkey` rellenos **antes de compilar**; «Acerca de» no dice «no configurado».
+- [ ] Prueba en máquina limpia: pantalla de activación → código de prueba → activa; reinicio sin Internet sigue activa; código revocado rechazado.
+- [ ] `cd supabase/tests; npm test` pasa; `cargo test access::` pasa.
+- [ ] Usuario administrador creado y en `multicast_beta_admins`; `node tools/beta-admin.mjs list` funciona.
+- [ ] El ejecutable no contiene `service_role`, la clave anon ni claves privadas (`Select-String` sobre el .exe por `eyJ` y `sb_secret`).
+
 ## Artefactos
 - [ ] `MultiCastStudio-<versión>-Setup.exe` y `-portable.exe` generados desde el mismo commit.
 - [ ] SHA-256 de cada artefacto anotado (`Get-FileHash -Algorithm SHA256`).
