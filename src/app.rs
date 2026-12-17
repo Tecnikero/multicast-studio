@@ -466,6 +466,19 @@ impl App {
                     egui::TextEdit::singleline(&mut self.access.code).hint_text("MCS-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX").desired_width(380.0).font(egui::TextStyle::Monospace),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(4.0);
+                if ui.add_enabled(!self.access.busy, egui::Button::new("📋 Pegar código")).clicked() {
+                    match clipboard_text() {
+                        Some(t) => {
+                            // admite el código con espacios, saltos de línea o texto alrededor
+                            let t = t.trim();
+                            let t = t.find("MCS").map(|i| &t[i..]).unwrap_or(t);
+                            self.access.code = t.split_whitespace().next().unwrap_or("").chars().take(60).collect();
+                            self.access.error = None;
+                        }
+                        None => self.access.error = Some("El portapapeles no tiene texto. Copia el código y vuelve a intentarlo.".into()),
+                    }
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let w = if expired.is_some() { 300.0 } else { 160.0 };
@@ -3851,5 +3864,33 @@ impl App {
     }
     pub fn log_lines(&self) -> Vec<String> {
         self.outputs.log.lock().iter().map(|l| l.text.clone()).collect()
+    }
+}
+
+/// Texto del portapapeles de Windows (CF_UNICODETEXT), sin depender de egui.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h: HANDLE = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 4096 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        out
     }
 }
