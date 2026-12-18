@@ -4,7 +4,7 @@
 ;            compiló; MultiCast no funciona sin ellas. Build GPL: ver TERCEROS.txt)
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0-beta.1"
+  #define AppVersion "0.2.0-beta.2"
 #endif
 #ifndef SourceExe
   #error "Falta /DSourceExe=<ruta al ejecutable de producción>"
@@ -12,7 +12,7 @@
 #ifndef FFmpegLibs
   #error "Falta /DFFmpegLibs=<carpeta bin del build de FFmpeg con las DLL>"
 #endif
-#define NumericVersion "0.2.0.1"
+#define NumericVersion "0.2.0.2"
 
 [Setup]
 AppId={{8C4A6E2B-5D1F-4B7A-9E3C-2F6D8A1B4C70}

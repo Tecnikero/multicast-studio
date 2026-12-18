@@ -1,3 +1,22 @@
+# MultiCast Studio 0.2.0-beta.2 (beta cerrada)
+
+## Nuevo
+- **Ya no hace falta instalar FFmpeg.** Emisión, grabación, cámaras, vídeos y stinger usan las
+  bibliotecas de FFmpeg que vienen con el instalador. Desaparece la opción «Ruta de FFmpeg».
+- Botón «Pegar código» en la pantalla de activación.
+- Interfaz más sobria: sin emojis, colores neutros y esquinas rectas.
+
+## Corregido
+- Con FFmpeg 9 o compilaciones recientes la emisión no arrancaba
+  («Error parsing options for input file pipe:0»).
+- Juegos en pantalla completa (p. ej. Minecraft) salían en negro en la captura de ventana:
+  ahora se cambia sola a la captura de Windows. Puede verse un borde amarillo en Windows 10.
+- Los botones de la lista de fuentes se salían del panel.
+
+## Licencia
+- Al incluir FFmpeg (build GPL con x264), el programa distribuido se rige por la GPL v3.
+  El código fuente está en el repositorio público.
+
 # MultiCast Studio 0.2.0-beta.1 (beta cerrada)
 
 Primera versión para un grupo reducido de usuarios. No es una versión estable.
