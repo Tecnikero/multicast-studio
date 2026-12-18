@@ -1,14 +1,16 @@
 ; Instalador de MultiCast Studio (Inno Setup 6). Ver docs/beta/INSTALLATION.md.
-; Compilar:  ISCC.exe /DAppVersion=0.2.0-beta.1 /DSourceExe=<ruta>\multicast-studio.exe installer\MultiCastStudio.iss
-; Opcional:  /DFFmpegExe=<ruta>\ffmpeg.exe  (incluye FFmpeg; ver la nota de licencia en INSTALLATION.md)
-; Opcional:  /DFFmpegLibs=<ruta>\bin  (DLL de FFmpeg para el codificador interno, ejecutable compilado con
-;            --features libav; build GPL: hay que ofrecer el código fuente, ver TERCEROS.txt)
+; Compilar:  ISCC.exe /DAppVersion=0.2.0-beta.1 /DSourceExe=<ruta>\multicast-studio.exe ^
+;            /DFFmpegLibs=<build de FFmpeg>\bin  (obligatorio: las DLL de FFmpeg n9.1 GPL con las que se
+;            compiló; MultiCast no funciona sin ellas. Build GPL: ver TERCEROS.txt)
 
 #ifndef AppVersion
   #define AppVersion "0.2.0-beta.1"
 #endif
 #ifndef SourceExe
   #error "Falta /DSourceExe=<ruta al ejecutable de producción>"
+#endif
+#ifndef FFmpegLibs
+  #error "Falta /DFFmpegLibs=<carpeta bin del build de FFmpeg con las DLL>"
 #endif
 #define NumericVersion "0.2.0.1"
 
@@ -61,16 +63,14 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "MultiCastStudio.exe"; Flags
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\docs\beta\CHANGELOG_BETA.md"; DestDir: "{app}"; DestName: "NOTAS_DE_VERSION.md"; Flags: ignoreversion
 Source: "TERCEROS.txt"; DestDir: "{app}"; Flags: ignoreversion
-#ifdef FFmpegExe
-Source: "{#FFmpegExe}"; DestDir: "{app}"; DestName: "ffmpeg.exe"; Flags: ignoreversion
-#endif
-#ifdef FFmpegLibs
 Source: "{#FFmpegLibs}\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFmpegLibs}\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFmpegLibs}\avutil-61.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFmpegLibs}\swresample-7.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFmpegLibs}\swscale-10.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFmpegLibs}\avdevice-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFmpegLibs}\avfilter-12.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFmpegLibs}\..\LICENSE.txt"; DestDir: "{app}"; DestName: "FFMPEG_LICENCIA.txt"; Flags: ignoreversion
-#endif
 
 [Icons]
 Name: "{group}\MultiCast Studio"; Filename: "{app}\MultiCastStudio.exe"

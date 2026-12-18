@@ -38,7 +38,7 @@
 
 - Windows 10 versión 2004 o posterior, o Windows 11 (64 bits).
 - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (ya viene con Windows 11 y con Edge actualizado).
-- [FFmpeg](https://ffmpeg.org/): `winget install ffmpeg`, o pon `ffmpeg.exe` junto al programa, o indica su ruta en ⚙ Ajustes.
+- No hace falta instalar FFmpeg: sus bibliotecas (DLL) vienen con el programa.
 - Para NVENC, driver de NVIDIA 610 o superior.
 
 ## Instalación
@@ -47,8 +47,7 @@
 
 1. Ejecuta `MultiCastStudio-<versión>-Setup.exe` (por usuario, sin administrador) o usa el
    `-portable.exe`, que no necesita instalación.
-2. Instala FFmpeg si no lo tienes: `winget install Gyan.FFmpeg`.
-3. Abre el programa. «ℹ Acerca de» muestra la versión, las notas, las actualizaciones y permite
+2. Abre el programa. «ℹ Acerca de» muestra la versión, las notas, las actualizaciones y permite
    exportar un paquete de diagnóstico.
 
 La configuración se guarda en `%APPDATA%\MultiCastStudio\config.json` y se conserva al
@@ -100,9 +99,11 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 | `dxgicap.rs` | Captura de pantalla y de ventanas/juegos con DXGI Desktop Duplication (la ventana se recorta del monitor), cursor incluido |
 | `browser.rs`, `procaudio.rs` | Fuentes web con WebView2 + Windows Graphics Capture, y su audio por captura de proceso WASAPI |
 | `sources.rs` | Imágenes, texto, cámara y vídeo |
-| `stinger.rs` | Transición stinger con FFmpeg preparado de antemano |
+| `avdec.rs` | Decodificación con las bibliotecas de FFmpeg: vídeos (con audio y bucle), cámaras DirectShow y el stinger con alfa |
+| `libav.rs` | Codificación con las bibliotecas de FFmpeg (x264, NVENC, QSV, AMF + AAC) y copia a grabación y destinos |
+| `stinger.rs` | Transición stinger preparada de antemano |
 | `audio.rs` | Mezclador, remuestreo, puerta de ruido, limitador y medidores |
-| `output.rs` | Un único codificador FFmpeg compartido por la emisión y la grabación; la grabación solo copia los paquetes |
+| `output.rs` | Un único codificador compartido por la emisión y la grabación (sincronía A/V); la grabación solo copia los paquetes |
 | `rtmp.rs` | Cliente RTMP/RTMPS propio (MPEG-TS → FLV, AMF0, TLS de Windows) con reconexión automática por destino |
 | `hotkeys.rs` | Atajos de teclado globales (RegisterHotKey) |
 | `chat.rs` | Chat nativo de Kick (Pusher) y Twitch (IRC por WebSocket) |
@@ -113,11 +114,22 @@ Prueba automática de extremo a extremo: con `MCS_SELFTEST_DIR=<carpeta>` (y `MC
 
 - Solo Windows.
 - El chat es de solo lectura y por ahora cubre Kick y Twitch (YouTube aún no).
-- Necesita FFmpeg instalado aparte.
 
 ## Licencia
 
-[MIT](LICENSE): puedes usar, modificar y distribuir el código libremente, manteniendo el aviso de copyright. FFmpeg no se incluye; se usa como programa externo bajo su propia licencia.
+El código de MultiCast Studio es [MIT](LICENSE). El programa se distribuye junto con las bibliotecas de FFmpeg en un build **GPL** (incluye libx264), cargadas en el mismo proceso: el instalador, en conjunto, se rige por la GPL v3, y quien lo reciba puede pedir el código fuente completo. Detalles en [installer/TERCEROS.txt](installer/TERCEROS.txt).
+
+### Compilar
+
+Hace falta el build de desarrollo de FFmpeg n9.1 «gpl-shared» de [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) y LLVM (libclang, para `bindgen`):
+
+```powershell
+$env:FFMPEG_DIR = "<carpeta del build de FFmpeg>"
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+cargo build --release
+```
+
+Para ejecutar el programa o las pruebas, la carpeta `bin` del build tiene que estar en el `PATH` o junto al ejecutable. Algunas pruebas marcadas `#[ignore]` usan `ffmpeg.exe` como servidor y para comprobar los archivos.
 
 ## Aviso
 

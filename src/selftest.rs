@@ -46,14 +46,9 @@ impl SelfTest {
             0 if t > 2.0 => {
                 app.add_item("Pantalla 1".into(), SourceKind::Monitor { index: 1, name: String::new() });
                 // fase 2: vídeo de prueba con tono de 440 Hz, cámara y texto
-                let media = self.dir.join("prueba_440hz.mp4");
-                let ok = std::process::Command::new("ffmpeg")
-                    .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2"])
-                    .arg(&media)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                self.log(format!("vídeo de prueba generado: {ok}"));
+                let media = self.dir.join("prueba_440hz.ts");
+                let ok = crate::libav::write_test_clip(&media, 6).map_err(|e| e.to_string());
+                self.log(format!("vídeo de prueba generado: {ok:?}"));
                 self.media = Some(app.add_item("Vídeo 440 Hz".into(), SourceKind::Media { path: media, looped: true }));
                 let cams = crate::sources::list_cameras();
                 self.log(format!("cámaras: {cams:?}"));

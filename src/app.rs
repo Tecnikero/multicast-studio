@@ -253,8 +253,6 @@ impl App {
         style(&cc.egui_ctx);
         let cfg = Config::load();
         let fps = cfg.settings.fps;
-        let ffmpeg = cfg.settings.ffmpeg_path.clone();
-        let use_libav = cfg.settings.libav;
         let hub = Arc::new(OutputHub::default());
         let mixer = Mixer::new();
         mixer.sync(&cfg.audio);
@@ -309,7 +307,7 @@ impl App {
             dialog: None,
             toasts: Vec::new(),
             save_due: None,
-            encoders: crate::output::encoders_for(&ffmpeg, use_libav),
+            encoders: crate::output::available_encoders(),
             selftest: crate::selftest::SelfTest::from_env(),
             mixer,
             meters: HashMap::new(),
@@ -349,7 +347,7 @@ impl App {
         let keys = app.shared.lock().cfg.hotkeys.clone();
         app.hotkeys.set(&keys);
         if !app.encoders.0 {
-            app.toast("No se encontró FFmpeg. Instálalo (winget install ffmpeg) o indica su ruta en Ajustes.", true);
+            app.toast("Faltan las bibliotecas de FFmpeg (avcodec, avformat…): reinstala MultiCast Studio. Sin ellas no se puede emitir ni grabar.", true);
         }
         if crate::report::webview2_version().is_none() {
             app.toast("No se encontró WebView2 Runtime: las fuentes de navegador y el chat no funcionarán. Instálalo desde la web de Microsoft.", true);
@@ -563,7 +561,7 @@ impl App {
 
     fn open_about(&mut self) {
         if self.sysinfo.lock().is_none() {
-            let (slot, gpu, ff) = (self.sysinfo.clone(), self.gpu_name.clone(), self.shared.lock().cfg.settings.ffmpeg_path.clone());
+            let (slot, gpu) = (self.sysinfo.clone(), self.gpu_name.clone());
             std::thread::spawn(move || {
                 let s = format!(
                     "MultiCast Studio {} (beta)\nSistema: {}\nCPU: {}\nMemoria: {:.1} GB\nGPU: {gpu}\nFFmpeg: {}\nWebView2: {}",
@@ -571,7 +569,7 @@ impl App {
                     crate::report::windows_version(),
                     crate::report::cpu_name(),
                     crate::report::ram_gb(),
-                    crate::report::ffmpeg_version(&ff),
+                    crate::report::ffmpeg_version(),
                     crate::report::webview2_version().unwrap_or_else(|| "NO INSTALADO".into())
                 );
                 *slot.lock() = Some(s);
@@ -2445,7 +2443,6 @@ impl App {
                 let mut save = false;
                 let busy = !self.outputs.sessions.is_empty();
                 let encoders = self.encoders.clone();
-                let mut recheck = false;
                 egui::Window::new("Ajustes").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     if busy {
                         ui.colored_label(Color32::from_rgb(245, 166, 35), "Hay una salida activa: detenla para cambiar resolución o FPS.");
@@ -2526,24 +2523,8 @@ impl App {
                         ui.label("Actualizaciones");
                         ui.checkbox(&mut s.update_check, "Buscar al iniciar").on_hover_text("Solo consulta si hay una versión nueva; no envía datos tuyos");
                         ui.end_row();
-                        ui.label("Codificador interno");
-                        if ui.checkbox(&mut s.libav, "Usar bibliotecas de FFmpeg (beta)").on_hover_text(crate::output::libav_status()).changed() {
-                            recheck = true;
-                        }
-                        ui.end_row();
-                        ui.label("Ruta de FFmpeg");
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut s.ffmpeg_path).hint_text("automático").desired_width(220.0));
-                            if ui.button("…").clicked()
-                                && let Some(p) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file()
-                            {
-                                s.ffmpeg_path = p.to_string_lossy().into_owned();
-                                recheck = true;
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("");
-                        ui.label(egui::RichText::new(if encoders.0 { format!("FFmpeg: {}", crate::output::ffmpeg_path(&s.ffmpeg_path)) } else { "FFmpeg no encontrado".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
+                        ui.label("FFmpeg");
+                        ui.label(egui::RichText::new(if encoders.0 { crate::output::libav_status() } else { "Faltan las bibliotecas de FFmpeg: reinstala MultiCast Studio".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
                         ui.end_row();
                     });
                     ui.add_space(8.0);
@@ -2551,9 +2532,6 @@ impl App {
                         save = true;
                     }
                 });
-                if recheck {
-                    self.encoders = crate::output::encoders_for(&s.ffmpeg_path, s.libav);
-                }
                 if save {
                     let new = (**s).clone();
                     let fps_changed = self.shared.lock().cfg.settings.fps != new.fps;

@@ -435,6 +435,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore] // necesita las DLL en el PATH
+    fn test_clip_roundtrip_without_ffmpeg_exe() {
+        let f = std::env::temp_dir().join("mcs_avdec_clip.ts");
+        crate::libav::write_test_clip(&f, 2).unwrap();
+        let url = f.to_string_lossy().into_owned();
+        assert_eq!(probe(&url).unwrap(), (640, 360, true));
+        let stop = AtomicBool::new(false);
+        let o = Opts { url: &url, format: None, input_opts: vec![], decoder: None, width: 320, height: 180, out: OutFmt::Rgba, fit: Fit::Stretch, realtime: false, looped: false, threads: 0 };
+        let mut samples = 0usize;
+        let mut on_frame = |_b: Vec<u8>| true;
+        let mut on_audio = |s: &[f32]| samples += s.len() / 2;
+        let end = run(&o, &stop, &mut on_frame, Some(&mut on_audio)).unwrap();
+        println!("fotogramas {} muestras {samples}", end.frames);
+        assert!(end.frames >= 58, "{}", end.frames);
+        assert!(samples > 90000, "{samples}");
+    }
+
+    #[test]
     #[ignore]
     fn webm_alpha_to_yuva() {
         let f = make("a.webm", &["-f", "lavfi", "-i", "color=c=red@0.5:s=64x64:r=30:d=0.5,format=yuva420p", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"]);

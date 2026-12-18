@@ -70,17 +70,8 @@ pub fn webview2_version() -> Option<String> {
     .find_map(|(root, p)| reg_str(root, &p, "pv").filter(|v| v != "0.0.0.0"))
 }
 
-pub fn ffmpeg_version(custom: &str) -> String {
-    let mut cmd = std::process::Command::new(crate::output::ffmpeg_path(custom));
-    cmd.args(["-hide_banner", "-version"]);
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    match cmd.output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.chars().take(80).collect()).unwrap_or_default(),
-        Err(_) => "NO ENCONTRADO".into(),
-    }
+pub fn ffmpeg_version() -> String {
+    crate::libav::version()
 }
 
 /// Limpia un texto antes de exportarlo.

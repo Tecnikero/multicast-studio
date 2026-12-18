@@ -7,8 +7,9 @@ use crate::config::{Destination, Encoder, Settings};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -128,8 +129,6 @@ pub struct Session {
     pub stopping: bool,
     finished: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
-    /// FFmpeg de esta salida (grabación, o emisión a destinos que no son RTMP)
-    child: Option<Arc<Mutex<Child>>>,
 }
 
 /// Cuenta los hilos vivos de una sesión; cuando el último termina, la sesión ha terminado.
@@ -171,65 +170,29 @@ pub struct OutputManager {
     enc: Option<EncProc>,
 }
 
-pub fn ffmpeg_path(custom: &str) -> String {
-    if !custom.trim().is_empty() && std::path::Path::new(custom.trim()).exists() {
-        return custom.trim().to_string();
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let p = dir.join("ffmpeg.exe");
-        if p.exists() {
-            return p.to_string_lossy().into_owned();
-        }
-    }
-    "ffmpeg".into()
-}
-
-fn no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-}
-
-/// Codificadores H.264 disponibles en el FFmpeg encontrado.
 static QSV_LOW_POWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Codificadores que funcionan de verdad: los de hardware se prueban codificando un frame (un
-/// driver antiguo puede tener NVENC en la lista y fallar al abrirlo). Se prueban en paralelo.
-pub fn available_encoders(custom: &str) -> (bool, Vec<Encoder>) {
-    let ff = ffmpeg_path(custom);
-    let mut cmd = Command::new(&ff);
-    cmd.args(["-hide_banner", "-encoders"]).stdout(Stdio::piped()).stderr(Stdio::null());
-    no_window(&mut cmd);
-    let Ok(o) = cmd.output() else { return (false, vec![Encoder::X264]) };
-    let s = String::from_utf8_lossy(&o.stdout).into_owned();
-    let listed: Vec<Encoder> = Encoder::ALL.into_iter().filter(|e| s.contains(&format!(" {} ", e.ffmpeg_name()))).collect();
-    let checks: Vec<_> = listed
+/// Codificadores que funcionan de verdad en este equipo: cada uno se abre con las bibliotecas
+/// (un driver antiguo puede tener NVENC y fallar al abrirlo). Se prueban en paralelo.
+/// Devuelve (bibliotecas encontradas, codificadores).
+pub fn available_encoders() -> (bool, Vec<Encoder>) {
+    if !crate::libav::available() {
+        return (false, vec![Encoder::X264]);
+    }
+    let checks: Vec<_> = Encoder::ALL
         .into_iter()
         .map(|e| {
-            let ff = ff.clone();
             std::thread::spawn(move || {
-                if e == Encoder::X264 {
-                    return Some(e);
-                }
-                let probe = |extra: &[&str]| {
-                    let mut c = Command::new(&ff);
-                    c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30", "-frames:v", "3", "-c:v", e.ffmpeg_name()]);
-                    c.args(extra).args(["-pix_fmt", "nv12", "-f", "null", "-"]);
-                    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                    no_window(&mut c);
-                    c.status().map(|st| st.success()).unwrap_or(false)
-                };
                 // QuickSync en modo de bajo consumo usa el bloque fijo de codificación en vez de los
                 // núcleos gráficos (~4 veces menos carga de GPU); las Intel antiguas no lo tienen
-                if e == Encoder::Qsv && probe(&["-low_power", "1"]) {
-                    QSV_LOW_POWER.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Some(e);
+                if e == Encoder::Qsv {
+                    QSV_LOW_POWER.store(true, Ordering::Relaxed);
+                    if crate::libav::probe(e.ffmpeg_name()) {
+                        return Some(e);
+                    }
+                    QSV_LOW_POWER.store(false, Ordering::Relaxed);
                 }
-                probe(&[]).then_some(e)
+                crate::libav::probe(e.ffmpeg_name()).then_some(e)
             })
         })
         .collect();
@@ -238,41 +201,15 @@ pub fn available_encoders(custom: &str) -> (bool, Vec<Encoder>) {
 }
 
 /// Argumentos del codificador indicado por su nombre en FFmpeg (para probarlo con otro que el elegido).
-#[cfg_attr(not(feature = "libav"), allow(dead_code))]
 pub(crate) fn video_args_for(s: &Settings, ffmpeg_name: &str) -> Vec<String> {
     let mut s = s.clone();
     s.encoder = Encoder::ALL.into_iter().find(|e| e.ffmpeg_name() == ffmpeg_name).unwrap_or(s.encoder);
     video_args(&s)
 }
 
-/// Estado del codificador interno (texto para la interfaz).
+/// Versión de las bibliotecas de FFmpeg (texto para la interfaz).
 pub fn libav_status() -> String {
-    #[cfg(feature = "libav")]
-    return crate::libav::version();
-    #[cfg(not(feature = "libav"))]
-    "Esta compilación no incluye el codificador interno: se usa ffmpeg.exe".into()
-}
-
-/// Codificadores utilizables: con el codificador interno activo cuentan también los que abre él.
-pub fn encoders_for(custom: &str, libav: bool) -> (bool, Vec<Encoder>) {
-    let (found, mut list) = available_encoders(custom);
-    if libav {
-        for e in libav_encoders() {
-            if !list.contains(&e) {
-                list.push(e);
-            }
-        }
-        list.sort_by_key(|e| Encoder::ALL.iter().position(|x| x == e));
-    }
-    (found, list)
-}
-
-/// Codificadores que funcionan con las bibliotecas internas (vacío si no están).
-pub fn libav_encoders() -> Vec<Encoder> {
-    #[cfg(feature = "libav")]
-    return Encoder::ALL.into_iter().filter(|e| crate::libav::probe(e.ffmpeg_name())).collect();
-    #[cfg(not(feature = "libav"))]
-    Vec::new()
+    crate::libav::version()
 }
 
 fn video_args(s: &Settings) -> Vec<String> {
@@ -298,65 +235,6 @@ fn video_args(s: &Settings) -> Vec<String> {
     .collect();
     a.extend(common.iter().map(|x| x.to_string()));
     a
-}
-
-/// Versión principal de FFmpeg (None si no se pudo saber). Se recuerda por ruta.
-fn ffmpeg_major(bin: &str) -> Option<u32> {
-    static CACHE: Mutex<Vec<(String, Option<u32>)>> = Mutex::new(Vec::new());
-    if let Some((_, v)) = CACHE.lock().iter().find(|(b, _)| b == bin) {
-        return *v;
-    }
-    let mut cmd = Command::new(bin);
-    cmd.arg("-version").stdout(Stdio::piped()).stderr(Stdio::null());
-    no_window(&mut cmd);
-    let out = cmd.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let v = parse_ffmpeg_major(&out);
-    CACHE.lock().push((bin.to_string(), v));
-    v
-}
-
-/// «ffmpeg version 9.0.2-full_build…», «ffmpeg version n9.1-54-g…» -> 9. Las de desarrollo («N-12345-g…») dan None.
-fn parse_ffmpeg_major(version_out: &str) -> Option<u32> {
-    let v = version_out.lines().next()?.strip_prefix("ffmpeg version ")?;
-    let v = v.strip_prefix('n').unwrap_or(v);
-    v.split(['.', '-']).next()?.parse().ok()
-}
-
-fn input_args(s: &Settings, audio_port: u16, ffmpeg_major: Option<u32>) -> Vec<String> {
-    let size = format!("{}x{}", s.width & !1, s.height & !1);
-    let audio_url = format!("tcp://127.0.0.1:{audio_port}");
-    [
-        "-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:1",
-        // el color se marca en la ENTRADA (el compositor ya entrega BT.709 rango limitado): marcarlo
-        // en la salida hacía que FFmpeg convirtiera cada frame por CPU (~9 veces más CPU)
-        "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &s.fps.to_string(),
-        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        "-thread_queue_size", "512", "-i", "pipe:0",
-        // audio del mezclador: f32le estéreo 48 kHz por TCP local (stdin ya lo usa el vídeo)
-        "-f", "f32le", "-ar", "48000", "-ac", "2", "-thread_queue_size", "1024", "-i", &audio_url,
-        "-map", "0:v:0", "-map", "1:a:0",
-    ]
-    .iter()
-    .map(|x| x.to_string())
-    .collect::<Vec<_>>()
-    .into_iter()
-    // FFmpeg 9 solo admite -thread_queue_size en salidas: en una entrada da «Error parsing options
-    // for input file pipe:0» (fallo de un tester). Las de desarrollo sin número se tratan como nuevas.
-    .fold((Vec::new(), false), |(mut v, skip), a| {
-        if skip {
-            return (v, false);
-        }
-        if a == "-thread_queue_size" && ffmpeg_major.is_none_or(|m| m >= 9) {
-            return (v, true);
-        }
-        v.push(a);
-        (v, false)
-    })
-    .0
-}
-
-fn audio_args(s: &Settings) -> Vec<String> {
-    ["-c:a", "aac", "-b:a", &format!("{}k", s.audio_bitrate), "-ar", "48000", "-ac", "2"].iter().map(|x| x.to_string()).collect()
 }
 
 /// Bytes libres para el usuario en la unidad de `dir`.
@@ -437,77 +315,10 @@ impl OutputManager {
         let finished = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let subs: Subs = Arc::new(Mutex::new(Vec::new()));
-        #[cfg(feature = "libav")]
-        if s.libav {
-            match self.start_libav(s, &finished, &stats, &subs) {
-                Ok(()) => return Ok(()),
-                Err(e) => push_line(&self.log, ENC_LABEL, Level::Warn, &format!("Codificador interno no disponible ({e}); se usa ffmpeg.exe")),
-            }
-        }
-        #[cfg(not(feature = "libav"))]
-        if s.libav {
-            push_line(&self.log, ENC_LABEL, Level::Warn, "Esta compilación no incluye el codificador interno; se usa ffmpeg.exe");
-        }
-        let audio_l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let ts_l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let bin = ffmpeg_path(&s.ffmpeg_path);
-        let mut args = input_args(s, audio_l.local_addr()?.port(), ffmpeg_major(&bin));
-        args.extend(video_args(s));
-        args.extend(audio_args(s));
-        args.extend(["-f".into(), "mpegts".into(), "-mpegts_flags".into(), "+resend_headers".into()]);
-        args.push(format!("tcp://127.0.0.1:{}", ts_l.local_addr()?.port()));
-
-        let mut cmd = Command::new(&bin);
-        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        no_window(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("No se pudo iniciar FFmpeg ({bin}): {e}. Instálalo o indica su ruta en Ajustes."))?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let child = Arc::new(Mutex::new(child));
-
-        // Sincronía: el codificador numera los fotogramas y las muestras de audio, así que ambos
-        // deben seguir el MISMO reloj real. Cada frame llega con su hora: si el compositor se
-        // atrasa (cambio de escena pesado) se repite el último fotograma; si sobran, se omiten.
-        // El audio igual: huecos -> silencio, adelantos -> se descarta. Así nunca se desfasan.
-        let (tx, atx, t0, sync) = self.spawn_inputs(s, Box::new(stdin), AudioDst::Tcp(audio_l), &finished);
-        // salida codificada: se reparte a las salidas activas
-        {
-            let (subs, log) = (subs.clone(), self.log.clone());
-            std::thread::spawn(move || {
-                crate::diag::name_thread("ffmpeg-salida-reparto");
-                if let Some(sock) = accept_timeout(&ts_l) {
-                    distribute(sock, &subs, &log);
-                }
-                subs.lock().clear(); // fin del codificador: cierra las entradas de las salidas
-            });
-        }
-        let _ = (t0, sync);
-        std::thread::spawn({
-            let stats = stats.clone();
-            move || read_progress(stdout, &stats)
-        });
-        {
-            let (log, finished, child) = (self.log.clone(), finished.clone(), child.clone());
-            std::thread::spawn(move || {
-                for raw in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let line = raw.trim();
-                    if !line.is_empty() {
-                        push_line(&log, ENC_LABEL, level_of(line), line);
-                    }
-                }
-                let _ = wait_exit(&child);
-                finished.store(true, Ordering::Release);
-            });
-        }
-        self.hub.set(tx, atx);
-        push_line(&self.log, ENC_LABEL, Level::Info, &format!("Codificador iniciado con {bin} ({}x{} @ {} fps, {})", s.width, s.height, s.fps, s.encoder.label()));
-        self.enc = Some(EncProc { stats, finished, subs, child: Some(child) });
-        Ok(())
+        self.start_libav(s, &finished, &stats, &subs)
     }
 
-    /// Codificador interno: mismas entradas (con la misma sincronía) y el mismo MPEG-TS de salida.
-    #[cfg(feature = "libav")]
+    /// Codificador: recibe NV12 y audio con la sincronía A/V y entrega MPEG-TS a `distribute`.
     fn start_libav(&mut self, s: &Settings, finished: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>, subs: &Subs) -> anyhow::Result<()> {
         let (reader, writer) = std::io::pipe()?;
         let (enc, warns) = crate::libav::LibEnc::new(s, &video_args(s), Box::new(writer), stats.clone(), finished.clone())?;
@@ -522,16 +333,16 @@ impl OutputManager {
                 subs.lock().clear();
             });
         }
-        let (tx, atx, _, _) = self.spawn_inputs(s, Box::new(crate::libav::VideoIn(enc.clone())), AudioDst::Lib(Box::new(crate::libav::AudioIn(enc))), finished);
+        let (tx, atx, _, _) = self.spawn_inputs(s, Box::new(crate::libav::VideoIn(enc.clone())), Box::new(crate::libav::AudioIn(enc)), finished);
         self.hub.set(tx, atx);
         push_line(&self.log, ENC_LABEL, Level::Info, &format!("Codificador interno iniciado: {} ({}x{} @ {} fps, {})", crate::libav::version(), s.width, s.height, s.fps, s.encoder.label()));
-        self.enc = Some(EncProc { stats: stats.clone(), finished: finished.clone(), subs: subs.clone(), child: None });
+        self.enc = Some(EncProc { stats: stats.clone(), finished: finished.clone(), subs: subs.clone() });
         Ok(())
     }
 
     /// Hilos de entrada (vídeo y audio con la sincronía A/V) hacia el codificador que sea.
     #[allow(clippy::type_complexity)]
-    fn spawn_inputs(&self, s: &Settings, video: Box<dyn Write + Send>, audio: AudioDst, finished: &Arc<AtomicBool>) -> (Sender<Stamped>, Sender<Stamped>, Arc<std::sync::OnceLock<Instant>>, Arc<SyncStats>) {
+    fn spawn_inputs(&self, s: &Settings, video: Box<dyn Write + Send>, audio: Box<dyn Write + Send>, finished: &Arc<AtomicBool>) -> (Sender<Stamped>, Sender<Stamped>, Arc<std::sync::OnceLock<Instant>>, Arc<SyncStats>) {
         let stdin = video;
         let t0: Arc<std::sync::OnceLock<Instant>> = Arc::new(std::sync::OnceLock::new());
         let sync = Arc::new(SyncStats::default());
@@ -540,7 +351,7 @@ impl OutputManager {
             let (t0, sync) = (t0.clone(), sync.clone());
             let period = 1.0 / s.fps.max(1) as f64;
             std::thread::spawn(move || {
-                crate::diag::name_thread("ffmpeg-entrada-video");
+                crate::diag::name_thread("codificador-entrada-video");
                 let mut stdin = stdin;
                 let Ok((first_t, first)) = rx.recv() else { return };
                 let _ = t0.set(first_t);
@@ -578,25 +389,13 @@ impl OutputManager {
                 }
             });
         }
-        // audio del mezclador por TCP local
+        // audio del mezclador
         let (atx, arx): (Sender<Stamped>, Receiver<Stamped>) = bounded(300);
         {
-            let log = self.log.clone();
             let (t0, sync) = (t0.clone(), sync.clone());
             std::thread::spawn(move || {
-                crate::diag::name_thread("ffmpeg-entrada-audio");
-                let mut sock: Box<dyn Write + Send> = match audio {
-                    AudioDst::Tcp(audio_l) => {
-                        let Some(sock) = accept_timeout(&audio_l) else {
-                            push_line(&log, ENC_LABEL, Level::Error, "FFmpeg no abrió la entrada de audio");
-                            while arx.recv().is_ok() {}
-                            return;
-                        };
-                        let _ = sock.set_nodelay(true);
-                        Box::new(TcpAudio(sock))
-                    }
-                    AudioDst::Lib(w) => w,
-                };
+                crate::diag::name_thread("codificador-entrada-audio");
+                let mut sock = audio;
                 const RATE: f64 = 48000.0;
                 const TOL: i64 = 4800; // 100 ms
                 let silence = vec![0u8; 4800 * 8];
@@ -666,15 +465,10 @@ impl OutputManager {
         if self.is_active(kind) {
             return Ok(());
         }
-        // FFmpeg de salida: copia lo ya codificado (casi no gasta CPU)
-        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:1", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy"]
-            .map(String::from)
-            .to_vec();
         let mut secrets = Vec::new();
         let mut file = None;
-        let mut slave_map: Vec<(u64, String)> = Vec::new();
         let mut rtmp_dests: Vec<(u64, String, crate::rtmp::Target)> = Vec::new();
-        let mut need_ffmpeg = true;
+        let mut need_copy = true;
         // las mismas salidas para la copia dentro del proceso: (destino, url, formato, opciones)
         #[allow(clippy::type_complexity)]
         let mut remux_outs: Vec<(Option<u64>, String, &'static str, Vec<(&'static str, &'static str)>)> = Vec::new();
@@ -684,7 +478,6 @@ impl OutputManager {
                 anyhow::ensure!(!active.is_empty(), "Activa al menos un destino en \"Destinos\".");
                 let missing: Vec<&str> = active.iter().filter(|d| d.server.trim().is_empty() || d.key.trim().is_empty()).map(|d| d.name.as_str()).collect();
                 anyhow::ensure!(missing.is_empty(), "Falta servidor o clave en: {}", missing.join(", "));
-                let mut slaves = Vec::new();
                 for d in active {
                     secrets.push(d.key.trim().to_string());
                     let server = d.server_url();
@@ -697,26 +490,14 @@ impl OutputManager {
                     let url = d.url();
                     anyhow::ensure!(!url.contains(['|', '[', ']']), "La URL de \"{}\" contiene caracteres no válidos (| [ ]).", d.name);
                     remux_outs.push((Some(d.id), url.clone(), "flv", vec![("flvflags", "no_duration_filesize")]));
-                    slave_map.push((d.id, server));
-                    slaves.push(format!("[f=flv:onfail=ignore:flvflags=no_duration_filesize:bsfs/a=aac_adtstoasc]{url}"));
                 }
-                need_ffmpeg = !slaves.is_empty();
-                // dentro de `tee` FFmpeg no traduce el código de códec de MPEG-TS al de FLV: se fija
-                // a mano (H.264 = 7, AAC = 10) o FLV rechaza la cabecera
-                args.extend(["-tag:v", "7", "-tag:a", "10", "-f", "tee"].map(String::from));
-                args.push(slaves.join("|"));
+                need_copy = remux_outs.iter().any(|o| o.0.is_some());
             }
             Kind::Record => {
                 let ext = if s.record_mkv { "mkv" } else { "mp4" };
                 let path = prepare_recording(&s.record_path, ext)?;
-                args.extend(["-bsf:a", "aac_adtstoasc"].map(String::from));
-                if !s.record_mkv {
-                    args.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"].map(String::from));
-                }
-                args.push("-n".into()); // nunca sobrescribir un archivo existente
                 let opts = if s.record_mkv { vec![] } else { vec![("movflags", "+frag_keyframe+empty_moov+default_base_moof")] };
                 remux_outs.push((None, path.to_string_lossy().into_owned(), if s.record_mkv { "matroska" } else { "mp4" }, opts));
-                args.push(path.to_string_lossy().into_owned());
                 file = Some(path);
             }
         }
@@ -730,15 +511,8 @@ impl OutputManager {
         let enc_stats = self.enc.as_ref().map(|e| e.stats.clone());
 
         let mut stdin: Option<Box<dyn Write + Send>> = None;
-        let mut child_arc = None;
-        #[cfg(feature = "libav")]
-        let in_process = need_ffmpeg && s.libav && crate::libav::available();
-        #[cfg(not(feature = "libav"))]
-        let in_process = false;
-        #[cfg(not(feature = "libav"))]
-        let _ = &remux_outs;
-        #[cfg(feature = "libav")]
-        if in_process {
+        // grabación y destinos que no son RTMP propio: copia de lo ya codificado (casi no gasta CPU)
+        if need_copy {
             let (reader, writer) = std::io::pipe()?;
             stdin = Some(Box::new(writer));
             let outs = remux_outs.into_iter().map(|(id, url, format, opts)| crate::libav::RemuxOut { id, url, format, opts }).collect();
@@ -775,68 +549,6 @@ impl OutputManager {
                 *exit_code.lock() = Some(if ok { 0 } else { 1 });
             });
         }
-        if need_ffmpeg && !in_process {
-            let bin = ffmpeg_path(&s.ffmpeg_path);
-            let mut cmd = Command::new(&bin);
-            cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            no_window(&mut cmd);
-            let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("No se pudo iniciar FFmpeg ({bin}): {e}. Instálalo o indica su ruta en Ajustes."))?;
-            stdin = child.stdin.take().map(|x| Box::new(x) as Box<dyn Write + Send>);
-            let stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
-            let child = Arc::new(Mutex::new(child));
-            child_arc = Some(child.clone());
-            {
-                // FPS, velocidad y frames perdidos son del codificador; tasa y tiempo, de esta salida
-                let stats = stats.clone();
-                let enc = enc_stats.clone();
-                let native = !rtmp_dests.is_empty();
-                std::thread::spawn(move || {
-                    let own = Arc::new(Mutex::new(Stats::default()));
-                    let own2 = own.clone();
-                    let stats2 = stats.clone();
-                    let merge = move || {
-                        if native {
-                            return; // las estadísticas las lleva la emisión propia
-                        }
-                        let mut st = own2.lock().clone();
-                        if let Some(e) = &enc {
-                            let e = e.lock();
-                            (st.fps, st.speed, st.drop, st.dup) = (e.fps, e.speed.clone(), e.drop, e.dup);
-                        }
-                        *stats2.lock() = st;
-                    };
-                    read_progress_then(stdout, &own, merge);
-                });
-            }
-            {
-                let log = self.log.clone();
-                let errs = dest_errors.clone();
-                let exit_code = exit_code.clone();
-                let secrets = secrets.clone();
-                let guard = alive.another();
-                std::thread::spawn(move || {
-                    let _guard = guard;
-                    for raw in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        let line = mask(raw.trim(), &secrets);
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let level = level_of(&line);
-                        if level == Level::Error && line.contains("Slave '") {
-                            for (id, server) in &slave_map {
-                                if line.contains(&mask(server, &secrets)) {
-                                    errs.lock().insert(*id);
-                                }
-                            }
-                        }
-                        push_line(&log, kind.label(), level, &line);
-                    }
-                    *exit_code.lock() = wait_exit(&child);
-                });
-            }
-        }
-
         // destinos RTMP propios: un hilo y una cola por destino
         let mut feeds = Vec::new();
         for (id, name, target) in rtmp_dests {
@@ -949,7 +661,7 @@ impl OutputManager {
             e.subs.lock().push(Sub { kind, tx, started: false });
         }
         self.push_log(kind, Level::Info, format!("Iniciado ({}x{} @ {} fps, {}; codificador compartido)", s.width, s.height, s.fps, s.encoder.label()));
-        self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code, child: child_arc });
+        self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code });
         set_live(kind, true);
         Ok(())
     }
@@ -958,15 +670,8 @@ impl OutputManager {
     fn release_encoder_if_idle(&mut self) {
         if self.sessions.iter().all(|s| s.stopping) {
             self.hub.clear();
-            if let Some(e) = self.enc.take() {
-                let (Some(child), finished) = (e.child.clone(), e.finished.clone()) else { return };
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    if !finished.load(Ordering::Acquire) {
-                        let _ = child.lock().kill();
-                    }
-                });
-            }
+            // al soltar las entradas el codificador vacía y cierra el TS
+            self.enc = None;
         }
     }
 
@@ -977,14 +682,6 @@ impl OutputManager {
         }
         if let Some(s) = self.sessions.iter_mut().find(|s| s.kind == kind) {
             s.stopping = true;
-            let Some(child) = s.child.clone() else { return self.release_encoder_if_idle() };
-            let finished = s.finished.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(10));
-                if !finished.load(Ordering::Acquire) {
-                    let _ = child.lock().kill();
-                }
-            });
         }
         self.release_encoder_if_idle();
     }
@@ -1005,17 +702,13 @@ impl OutputManager {
                     self.last_recording = s.file.clone();
                 }
                 let lvl = if s.stopping { Level::Info } else { Level::Error };
-                if s.child.is_some() {
-                    self.push_log(s.kind, lvl, format!("FFmpeg terminó (código {code:?})"));
-                } else {
-                    let msg = match (s.kind, s.stopping) {
-                        (Kind::Record, true) => "Grabación detenida",
-                        (Kind::Record, false) => "La grabación terminó por un error",
-                        (_, true) => "Emisión detenida",
-                        _ => "La emisión terminó: no queda ningún destino conectado",
-                    };
-                    self.push_log(s.kind, lvl, msg);
-                }
+                let msg = match (s.kind, s.stopping) {
+                    (Kind::Record, true) => "Grabación detenida",
+                    (Kind::Record, false) => "La grabación terminó por un error",
+                    (_, true) => "Emisión detenida",
+                    _ => "La emisión terminó: no queda ningún destino conectado",
+                };
+                self.push_log(s.kind, lvl, msg);
                 ended.push(Ended { kind: s.kind, code, expected: s.stopping, file: s.file });
             } else {
                 i += 1;
@@ -1264,34 +957,10 @@ fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<(Instant, Arc<crate::rtmp:
     }
 }
 
-enum AudioDst {
-    Tcp(std::net::TcpListener),
-    #[cfg_attr(not(feature = "libav"), allow(dead_code))]
-    Lib(Box<dyn Write + Send>),
-}
-
-/// Audio a FFmpeg por TCP; al soltarlo se cierra el sentido de escritura (FFmpeg ve el fin).
-struct TcpAudio(std::net::TcpStream);
-impl Write for TcpAudio {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.write(b)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-impl Drop for TcpAudio {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Write);
-    }
-}
-
 struct EncProc {
     stats: Arc<Mutex<Stats>>,
     finished: Arc<AtomicBool>,
     subs: Subs,
-    /// None con el codificador interno
-    child: Option<Arc<Mutex<Child>>>,
 }
 
 /// Salida suscrita al codificador; `started` = ya recibió cabeceras y un fotograma clave.
@@ -1309,70 +978,6 @@ pub(crate) fn push_line(log: &Mutex<VecDeque<LogLine>>, label: &str, level: Leve
     l.push_back(LogLine { level, text: line });
     while l.len() > 1000 {
         l.pop_front();
-    }
-}
-
-fn level_of(line: &str) -> Level {
-    let lower = line.to_lowercase();
-    if ["error", "failed", "invalid", "refused", "denied", "not found", "unable"].iter().any(|w| lower.contains(w)) {
-        Level::Error
-    } else if lower.contains("warn") {
-        Level::Warn
-    } else {
-        Level::Info
-    }
-}
-
-fn wait_exit(child: &Mutex<Child>) -> Option<i32> {
-    loop {
-        if let Ok(Some(st)) = child.lock().try_wait() {
-            return st.code();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-fn accept_timeout(l: &std::net::TcpListener) -> Option<std::net::TcpStream> {
-    let _ = l.set_nonblocking(true);
-    let deadline = Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        match l.accept() {
-            Ok((sock, _)) => {
-                let _ = sock.set_nonblocking(false);
-                return Some(sock);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-fn read_progress(stdout: std::process::ChildStdout, stats: &Mutex<Stats>) {
-    read_progress_then(stdout, stats, || {});
-}
-
-/// Lee `-progress pipe:1`; tras cada bloque completo llama a `done`.
-fn read_progress_then(stdout: std::process::ChildStdout, stats: &Mutex<Stats>, done: impl Fn()) {
-    let mut cur = Stats::default();
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let v = v.trim();
-        match k.trim() {
-            "frame" => cur.frame = v.parse().unwrap_or(0),
-            "fps" => cur.fps = v.parse().unwrap_or(0.0),
-            "bitrate" => cur.bitrate = v.trim_end_matches("kbits/s").parse().ok(),
-            "speed" => cur.speed = v.trim_end_matches('x').to_string(),
-            "drop_frames" => cur.drop = v.parse().unwrap_or(0),
-            "dup_frames" => cur.dup = v.parse().unwrap_or(0),
-            "out_time" => cur.out_time = v.split('.').next().unwrap_or("").to_string(),
-            "progress" => {
-                *stats.lock() = cur.clone();
-                done();
-            }
-            _ => {}
-        }
     }
 }
 
@@ -1577,6 +1182,12 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+/// ffmpeg.exe solo para las pruebas (servidores locales y comprobación de archivos); la app no lo usa.
+#[cfg(test)]
+pub(crate) fn ffmpeg_path(_custom: &str) -> String {
+    "ffmpeg".into()
 }
 
 #[cfg(test)]
@@ -2036,7 +1647,7 @@ mod beta_tests {
     use super::*;
 
     /// Grabación MP4 y destino que no es RTMP propio (FLV por TCP) con la copia de la ruta elegida
-    /// (MCS_LIBAV=1: dentro del proceso). `cargo test copy_outputs -- --ignored --nocapture`
+    /// dentro del proceso. `cargo test copy_outputs -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn copy_outputs_mp4_and_flv() {
@@ -2089,23 +1700,6 @@ mod beta_tests {
             println!("{}: {info} | errores: {errs}", f.display());
             assert!(info.contains("h264") && info.contains("aac"), "{info}");
             assert!(errs.trim().is_empty(), "{errs}");
-        }
-    }
-
-    #[test]
-    fn ffmpeg_version_and_thread_queue() {
-        assert_eq!(parse_ffmpeg_major("ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright"), Some(9));
-        assert_eq!(parse_ffmpeg_major("ffmpeg version n9.1-54-gc04ebf51dc-20261217 Copyright"), Some(9));
-        assert_eq!(parse_ffmpeg_major("ffmpeg version 7.1.1-essentials_build"), Some(7));
-        assert_eq!(parse_ffmpeg_major("ffmpeg version N-118000-g1234"), None);
-        // build master de gyan (el del tester): fecha en vez de número -> se trata como nueva
-        assert!(parse_ffmpeg_major("ffmpeg version 2026-12-03-git-979c397ce7-essentials_build-www.gyan.dev").is_none_or(|m| m >= 9));
-        let s = Settings::default();
-        assert!(input_args(&s, 1, Some(7)).iter().any(|a| a == "-thread_queue_size"));
-        for v in [Some(9), None] {
-            let a = input_args(&s, 1, v);
-            assert!(!a.iter().any(|a| a == "-thread_queue_size" || a == "512" || a == "1024"), "{a:?}");
-            assert!(a.iter().any(|a| a == "pipe:0"));
         }
     }
 

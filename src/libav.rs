@@ -1,9 +1,8 @@
 //! Codificador dentro del proceso con las bibliotecas de FFmpeg (libavcodec/libavformat).
 //!
-//! Sustituye al `ffmpeg.exe` del codificador compartido: recibe los mismos NV12 y f32le que antes
-//! iban por la tubería y el TCP, y entrega el MISMO MPEG-TS a `distribute`, así que la emisión
-//! RTMP propia, la grabación y los demás destinos no cambian. Las DLL se cargan en diferido
-//! (build.rs): si faltan, `available()` da false y se usa ffmpeg.exe.
+//! Codificador compartido: recibe NV12 y audio f32le y entrega MPEG-TS a `distribute`, del que
+//! salen la emisión RTMP propia, la grabación y los demás destinos. Las DLL se cargan en diferido
+//! (build.rs): si faltan, `available()` da false y la app avisa.
 
 use ffmpeg_sys_next as ff;
 use parking_lot::Mutex;
@@ -444,7 +443,7 @@ struct Out {
     alive: bool,
 }
 
-/// Copia el MPEG-TS del codificador a las salidas (lo que hacía `ffmpeg.exe -c copy`), dentro del proceso.
+/// Copia el MPEG-TS del codificador a las salidas (sin recodificar), dentro del proceso.
 /// Una salida que falla se cierra sola y las demás siguen (como `onfail=ignore`).
 /// `on_err(id, texto)` informa de cada fallo; `on_bytes(n)` de lo escrito. Devuelve true si todo fue bien.
 pub fn remux(input: Box<dyn std::io::Read + Send>, outs: Vec<RemuxOut>, on_err: &dyn Fn(Option<u64>, String), on_bytes: &mut dyn FnMut(usize)) -> bool {
@@ -590,4 +589,35 @@ unsafe fn open_out(ictx: *mut ff::AVFormatContext, o: &RemuxOut) -> anyhow::Resu
         }
         Ok(ctx)
     }
+}
+
+/// Escribe un vídeo de prueba (.ts) de `secs` segundos: barras que se mueven y un tono de 440 Hz.
+/// Lo usa la autoprueba (sin ffmpeg.exe).
+pub fn write_test_clip(path: &std::path::Path, secs: u32) -> anyhow::Result<()> {
+    let s = Settings { width: 640, height: 360, fps: 30, video_bitrate: 1500, x264_preset: "ultrafast".into(), encoder: crate::config::Encoder::X264, ..Default::default() };
+    let file = std::fs::File::create(path)?;
+    let (stats, fin) = (Arc::new(Mutex::new(Stats::default())), Arc::new(AtomicBool::new(false)));
+    let (enc, _) = LibEnc::new(&s, &crate::output::video_args_for(&s, "libx264"), Box::new(std::io::BufWriter::new(file)), stats, fin)?;
+    let (w, h) = (640usize, 360usize);
+    let mut frame = vec![128u8; w * h * 3 / 2];
+    let mut k = 0u64;
+    for i in 0..(secs * 30) as usize {
+        for y in 0..h {
+            for x in 0..w {
+                frame[y * w + x] = (((x + i * 4) / 80 % 2) * 160 + 40) as u8;
+            }
+        }
+        enc.video(&frame)?;
+        // 1600 muestras por fotograma (48000 / 30)
+        let mut a = Vec::with_capacity(1600 * 8);
+        for _ in 0..1600 {
+            let v = ((k as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin() * 0.3) as f32;
+            a.extend_from_slice(&v.to_le_bytes());
+            a.extend_from_slice(&v.to_le_bytes());
+            k += 1;
+        }
+        enc.audio(&a)?;
+    }
+    drop(enc); // vacía los códecs y cierra el archivo
+    Ok(())
 }

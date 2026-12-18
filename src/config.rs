@@ -350,9 +350,6 @@ pub struct Settings {
     pub x264_preset: String,
     pub record_path: PathBuf,
     pub record_mkv: bool,
-    pub ffmpeg_path: String,
-    /// Codificar dentro del programa con las bibliotecas de FFmpeg (si están); si no, ffmpeg.exe.
-    pub libav: bool,
     pub transition: Transition,
     pub transition_ms: u32,
     pub stinger_path: String,
@@ -375,8 +372,6 @@ impl Default for Settings {
             x264_preset: "veryfast".into(),
             record_path: dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")),
             record_mkv: true,
-            ffmpeg_path: String::new(),
-            libav: cfg!(test) && std::env::var_os("MCS_LIBAV").is_some(),
             transition: Transition::Fade,
             stinger_path: String::new(),
             stinger_point_ms: 500,

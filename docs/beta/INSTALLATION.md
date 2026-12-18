@@ -6,7 +6,7 @@
 |---|---|
 | Sistema | Windows 10 1809 (compilación 17763) o posterior, o Windows 11; 64 bits |
 | GPU | Compatible con Vulkan o DirectX 12 (wgpu). NVENC / Quick Sync / AMF opcionales |
-| FFmpeg | **No incluido** en el instalador de la beta: `winget install Gyan.FFmpeg` (o indicar su ruta en Ajustes) |
+| FFmpeg | **Incluido**: las bibliotecas (DLL) van con el programa; no hace falta ffmpeg.exe |
 | WebView2 Runtime | Viene con Windows 11 y con Edge en Windows 10. El instalador avisa si falta |
 | Visual C++ Redistributable | **No hace falta**: el ejecutable enlaza el CRT de forma estática |
 
@@ -53,7 +53,8 @@ Para borrarlo todo, eliminar además `%APPDATA%\MultiCastStudio` a mano.
 ## Versión portable
 
 `MultiCastStudio-0.2.0-beta.1-portable.exe`: el mismo ejecutable, sin instalar. Usa la misma
-configuración en `%APPDATA%\MultiCastStudio`. Si hay un `ffmpeg.exe` junto al ejecutable, lo usa.
+configuración en `%APPDATA%\MultiCastStudio`. Necesita las DLL de FFmpeg en la misma carpeta, así que se
+reparte como carpeta (o .zip) con el ejecutable y las DLL.
 
 ## Decisión: Inno Setup en vez de WiX
 
@@ -72,19 +73,17 @@ despliegue empresarial, se puede añadir un MSI.
 
 ```powershell
 cargo build --release
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=0.2.0-beta.1" "/DSourceExe=<carpeta de compilación>\release\multicast-studio.exe" installer\MultiCastStudio.iss
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=0.2.0-beta.1" "/DSourceExe=<carpeta de compilación>\release\multicast-studio.exe" "/DFFmpegLibs=<build de FFmpeg>\bin" installer\MultiCastStudio.iss
 ```
 
 Sale en `dist\MultiCastStudio-0.2.0-beta.1-Setup.exe`.
 
 ## FFmpeg y licencias
 
-- La compilación de FFmpeg de este equipo (gyan.dev 9.0.2 «full») está configurada con
-  `--enable-gpl --enable-version3` y **sin** `--enable-nonfree`: es redistribuible bajo **GPLv3**,
-  siempre que se entregue su licencia y se ofrezca el código fuente correspondiente.
-- MultiCast lo ejecuta como **programa aparte** (no lo enlaza), así que MultiCast sigue siendo MIT.
-- **Decisión para la beta: no incluirlo** (son ~228 MB y la oferta de código fuente debe quedar
-  resuelta). El script lo admite con `/DFFmpegExe=<ruta>`; antes de usarlo hay que añadir
-  `FFMPEG_LICENCIA.txt` (licencia GPLv3 + enlace exacto al código fuente de esa versión) y
-  revisar la opción de una compilación LGPL más pequeña.
+- MultiCast usa las **bibliotecas** de FFmpeg n9.1 (build «gpl-shared» de BtbN, con libx264) dentro
+  de su propio proceso para codificar, grabar, decodificar vídeos y leer cámaras. No usa ffmpeg.exe.
+- Al ir enlazadas, el instalador es una obra combinada bajo **GPLv3**: se incluye
+  `FFMPEG_LICENCIA.txt` y hay que ofrecer el código fuente completo (de MultiCast y de FFmpeg) a
+  quien reciba el instalador. El código propio de MultiCast sigue siendo MIT. Ver `TERCEROS.txt`.
+- Las DLL suman unos 100 MB (avcodec, avformat, avutil, swresample, swscale, avdevice, avfilter).
 - No se descarga nada durante la instalación.
