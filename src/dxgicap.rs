@@ -6,7 +6,7 @@
 use crate::sources::{Feed, FrameData};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -128,6 +128,8 @@ struct Sub {
     feed: Arc<Feed>,
     crop: parking_lot::Mutex<Crop>,
     stop: AtomicBool,
+    /// Frames negros seguidos (juego en pantalla completa exclusiva: DXGI no lo ve).
+    black: AtomicU32,
 }
 
 /// Windows solo deja duplicar cada monitor UNA vez por programa: todas las fuentes de un
@@ -183,7 +185,7 @@ fn track_monitor(index: usize, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
             }
         }
     };
-    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false) });
+    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false), black: AtomicU32::new(0) });
     subscribe(hmon, sub.clone(), fps);
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(100));
@@ -202,12 +204,19 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
         };
         let hwnd = HWND(w.as_raw_hwnd());
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false) });
+        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false), black: AtomicU32::new(0) });
         subscribe(hmon, sub.clone(), fps);
         while !stop.load(Ordering::Acquire) {
             unsafe {
                 if !IsWindow(Some(hwnd)).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon {
                     break; // se cerró o se movió a otro monitor: volver a empezar
+                }
+                // ~2 s de negro con la ventana visible: probar la captura de Windows (WGC)
+                if !IsIconic(hwnd).as_bool() && sub.black.load(Ordering::Relaxed) >= fps.clamp(1, 120) * 2 {
+                    sub.stop.store(true, Ordering::Release);
+                    crate::output::log_to_file(&format!("[CAPTURA] \"{title}\" sale negra con DXGI: uso la captura de Windows"));
+                    crate::wgccap::run_window(hwnd, fps, feed, stop);
+                    break;
                 }
                 *sub.crop.lock() = if IsIconic(hwnd).as_bool() { Crop::Hidden } else { client_rect(hwnd).map(Crop::Rect).unwrap_or(Crop::Hidden) };
             }
@@ -308,6 +317,11 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                         if data.len() != (w * h * 4) as usize {
                             continue;
                         }
+                        if is_black(data) {
+                            sub.black.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            sub.black.store(0, Ordering::Relaxed);
+                        }
                         let mut px = data.to_vec();
                         crate::diag::since_bytes(crate::diag::Stage::CapCopia, t_copy, px.len());
                         let _cur = crate::diag::scope(crate::diag::Stage::CapCursor);
@@ -384,4 +398,17 @@ mod tests {
         }
         assert_eq!((f.width as i32, f.height as i32), (r.right - r.left, r.bottom - r.top));
     }
+}
+
+/// ¿Frame (casi) negro? Muestra ~256 píxeles repartidos.
+fn is_black(data: &[u8]) -> bool {
+    let n = data.len() / 4;
+    if n == 0 {
+        return true;
+    }
+    let step = (n / 256).max(1);
+    (0..n).step_by(step).all(|i| {
+        let o = i * 4;
+        data[o] < 10 && data[o + 1] < 10 && data[o + 2] < 10
+    })
 }

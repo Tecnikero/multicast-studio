@@ -10,6 +10,7 @@ mod config;
 mod diag;
 mod docks;
 mod dxgicap;
+mod wgccap;
 mod hotkeys;
 mod obsimport;
 #[cfg(feature = "libav")]
