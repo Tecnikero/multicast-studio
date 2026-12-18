@@ -55,7 +55,7 @@ impl SelfTest {
                     .unwrap_or(false);
                 self.log(format!("vídeo de prueba generado: {ok}"));
                 self.media = Some(app.add_item("Vídeo 440 Hz".into(), SourceKind::Media { path: media, looped: true }));
-                let cams = crate::sources::list_cameras(&crate::output::ffmpeg_path(""));
+                let cams = crate::sources::list_cameras();
                 self.log(format!("cámaras: {cams:?}"));
                 if let Some(cam) = cams.iter().find(|c| c.contains("OBS")).or(cams.first()) {
                     self.camera = Some(app.add_item(cam.clone(), SourceKind::Camera { device: cam.clone(), width: 1280, height: 720 }));

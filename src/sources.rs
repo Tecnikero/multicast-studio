@@ -4,14 +4,12 @@
 
 use crate::audio::Mixer;
 use crate::config::{SourceKind, TextAlign, TextStyle};
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+
 use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
 
@@ -97,7 +95,6 @@ impl Feed {
 /// Proceso FFmpeg de una fuente (cámara o multimedia).
 struct Proc {
     stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
     audio_id: Option<u64>,
 }
 
@@ -123,7 +120,6 @@ pub struct SourceManager {
     /// Elemento → clave de su instancia.
     items: HashMap<u64, String>,
     pub fps: u32,
-    pub ffmpeg: String,
     mixer: Arc<Mixer>,
     /// Captura del audio del árbol de procesos de WebView2 (pid, captura).
     browser_audio: Option<(u32, crate::procaudio::ProcessCapture)>,
@@ -186,8 +182,8 @@ pub fn find_window(title: &str, process: &str) -> Option<Window> {
 }
 
 impl SourceManager {
-    pub fn new(fps: u32, ffmpeg: String, mixer: Arc<Mixer>) -> Self {
-        Self { entries: HashMap::new(), items: HashMap::new(), fps, ffmpeg, mixer, browser_audio: None }
+    pub fn new(fps: u32, mixer: Arc<Mixer>) -> Self {
+        Self { entries: HashMap::new(), items: HashMap::new(), fps, mixer, browser_audio: None }
     }
 
     pub fn feed(&self, id: u64) -> Option<Arc<Feed>> {
@@ -279,9 +275,6 @@ impl SourceManager {
             Some(Running::Dxgi(stop)) => stop.store(true, Ordering::Release),
             Some(Running::Process(p)) => {
                 p.stop.store(true, Ordering::Release);
-                if let Some(c) = p.child.lock().as_mut() {
-                    let _ = c.kill();
-                }
                 if let Some(id) = p.audio_id {
                     self.mixer.unregister(id);
                 }
@@ -333,21 +326,16 @@ impl SourceManager {
             }
             SourceKind::Camera { device, width, height } => {
                 let (w, h) = ((*width).clamp(16, 3840) & !1, (*height).clamp(16, 2160) & !1);
-                let vf = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000");
-                let input = format!("video={device}");
-                let base = |extra: &[&str]| -> Vec<String> {
-                    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "dshow", "-rtbufsize", "100M"].map(String::from).to_vec();
-                    a.extend(extra.iter().map(|s| s.to_string()));
-                    a.extend(["-i", &input, "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"].map(String::from));
-                    a
-                };
-                let size = format!("{w}x{h}");
+                let base = vec![("rtbufsize", "100M".to_string())];
+                let mut wanted = base.clone();
+                wanted.extend([("video_size", format!("{w}x{h}")), ("framerate", "30".to_string())]);
                 // primero con la resolución pedida a la cámara; si no la admite, con la suya
-                let variants = vec![base(&["-video_size", &size, "-framerate", "30"]), base(&[])];
-                Some(Running::Process(spawn_reader(self.ffmpeg.clone(), variants, w, h, feed, None, "la cámara")))
+                let job = Job { url: format!("video={device}"), format: Some("dshow"), variants: vec![wanted, base], w, h, fit: crate::avdec::Fit::Pad, realtime: false, looped: false, what: "la cámara" };
+                Some(Running::Process(spawn_reader(job, feed, None)))
             }
             SourceKind::Media { path, looped } => {
-                let info = match probe(&self.ffmpeg, path) {
+                let url = path.to_string_lossy().into_owned();
+                let info = match crate::avdec::probe(&url) {
                     Ok(i) => i,
                     Err(e) => {
                         feed.set_error(e);
@@ -359,27 +347,13 @@ impl SourceManager {
                 w *= k;
                 h *= k;
                 let (w, h) = ((w as u32).max(2) & !1, (h as u32).max(2) & !1);
-                let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-hwaccel", "auto"].map(String::from).to_vec();
-                if *looped {
-                    args.extend(["-stream_loop", "-1"].map(String::from));
-                }
-                args.extend(["-re", "-i"].map(String::from));
-                args.push(path.to_string_lossy().into_owned());
-                args.extend(["-map", "0:v:0", "-vf", &format!("scale={w}:{h},format=rgba"), "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"].map(String::from));
-                let mut audio = None;
-                if info.2 {
-                    match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                        Ok(l) => {
-                            let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
-                            args.extend(["-map", "0:a:0", "-f", "f32le", "-ar", "48000", "-ac", "2", &format!("tcp://127.0.0.1:{port}")].map(String::from));
-                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            audio = Some((l, self.mixer.register_external(id, &name)));
-                        }
-                        Err(e) => feed.set_error(format!("Audio del vídeo no disponible: {e}")),
-                    }
-                }
+                let audio = info.2.then(|| {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.mixer.register_external(id, &name)
+                });
                 let has_audio = audio.is_some();
-                let mut p = spawn_reader(self.ffmpeg.clone(), vec![args], w, h, feed, audio, "el vídeo");
+                let job = Job { url, format: None, variants: vec![Vec::new()], w, h, fit: crate::avdec::Fit::Stretch, realtime: true, looped: *looped, what: "el vídeo" };
+                let mut p = spawn_reader(job, feed, audio);
                 if has_audio {
                     p.audio_id = Some(id);
                 }
@@ -399,182 +373,83 @@ impl SourceManager {
 }
 
 
-// ---------------------------------------------------------------- procesos FFmpeg
+// ---------------------------------------------------------------- vídeo con las bibliotecas de FFmpeg
 
-fn no_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-}
-
-/// Lanza FFmpeg (probando cada variante de argumentos hasta que una entregue frames) y publica
-/// cada frame RGBA `w`×`h` en el feed. Si hay `audio`, acepta la conexión TCP del audio y lo
-/// pasa al mezclador.
-fn spawn_reader(
-    bin: String,
-    variants: Vec<Vec<String>>,
+struct Job {
+    url: String,
+    format: Option<&'static str>,
+    /// opciones de entrada; se prueban en orden hasta que una entregue fotogramas
+    variants: Vec<Vec<(&'static str, String)>>,
     w: u32,
     h: u32,
-    feed: Arc<Feed>,
-    audio: Option<(std::net::TcpListener, Arc<crate::audio::Input>)>,
+    fit: crate::avdec::Fit,
+    realtime: bool,
+    looped: bool,
     what: &'static str,
-) -> Proc {
+}
+
+/// Decodifica en un hilo y publica cada fotograma RGBA `w`×`h` en el feed; el audio (si hay
+/// entrada en el mezclador) va al mezclador.
+fn spawn_reader(job: Job, feed: Arc<Feed>, audio: Option<Arc<crate::audio::Input>>) -> Proc {
     let stop = Arc::new(AtomicBool::new(false));
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    if let Some((listener, input)) = audio {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            crate::diag::name_thread("fuente-ffmpeg-audio");
-            let _ = listener.set_nonblocking(true);
-            let sock = loop {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((s, _)) => break s,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => return,
-                }
-            };
-            let _ = sock.set_nonblocking(false);
-            let mut sock = sock;
-            let mut buf = vec![0u8; 3840 * 4];
-            let mut pending: Vec<u8> = Vec::new();
-            let mut samples: Vec<f32> = Vec::new();
-            while let Ok(n) = sock.read(&mut buf) {
-                if n == 0 || stop.load(Ordering::Acquire) {
-                    break;
-                }
-                pending.extend_from_slice(&buf[..n]);
-                let usable = pending.len() / 8 * 8; // pares de muestras f32 (L,R)
-                samples.clear();
-                samples.extend(pending[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-                pending.drain(..usable);
-                input.push(&samples);
-            }
-        });
-    }
     {
         let stop = stop.clone();
-        let child_slot = child_slot.clone();
         std::thread::spawn(move || {
-            crate::diag::name_thread("fuente-ffmpeg");
-            let frame_len = (w * h * 4) as usize;
+            crate::diag::name_thread("fuente-video");
             let mut last_err = String::new();
-            for args in variants {
+            for v in &job.variants {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let mut cmd = Command::new(&bin);
-                cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-                no_window(&mut cmd);
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        feed.set_error(format!("No se pudo iniciar FFmpeg para {what}: {e}"));
-                        return;
+                let o = crate::avdec::Opts {
+                    url: &job.url,
+                    format: job.format,
+                    input_opts: v.iter().map(|(k, v)| (*k, v.clone())).collect(),
+                    decoder: None,
+                    width: job.w,
+                    height: job.h,
+                    out: crate::avdec::OutFmt::Rgba,
+                    fit: job.fit,
+                    realtime: job.realtime,
+                    looped: job.looped,
+                    threads: 0,
+                };
+                let (w, h) = (job.w, job.h);
+                let mut on_frame = |buf: Vec<u8>| {
+                    feed.publish(FrameData { width: w, height: h, rgba: buf, fmt: 0 });
+                    true
+                };
+                let mut push = |s: &[f32]| {
+                    if let Some(a) = &audio {
+                        a.push(s);
                     }
                 };
-                let mut out = child.stdout.take().unwrap();
-                let err = child.stderr.take().unwrap();
-                *child_slot.lock() = Some(child);
-                let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-                {
-                    let errors = errors.clone();
-                    std::thread::spawn(move || {
-                        for l in BufReader::new(err).lines().map_while(Result::ok) {
-                            let mut e = errors.lock();
-                            e.push(l);
-                            if e.len() > 20 {
-                                e.remove(0);
-                            }
+                let on_audio: Option<&mut dyn FnMut(&[f32])> = if audio.is_some() { Some(&mut push) } else { None };
+                match crate::avdec::run(&o, &stop, &mut on_frame, on_audio) {
+                    Ok(end) if end.frames > 0 => {
+                        if let Some(e) = end.error
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            // funcionó y luego se cortó (cámara desconectada)
+                            feed.set_error(format!("Se interrumpió {}: {e}", job.what));
                         }
-                    });
-                }
-                let mut frames = 0u64;
-                loop {
-                    let mut buf = vec![0u8; frame_len];
-                    if out.read_exact(&mut buf).is_err() {
-                        break;
+                        return; // fin del archivo sin bucle: se queda el último fotograma
                     }
-                    frames += 1;
-                    feed.publish(FrameData { width: w, height: h, rgba: buf, fmt: 0 });
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                if let Some(mut c) = child_slot.lock().take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                last_err = errors.lock().iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
-                if frames > 0 {
-                    // funcionó y luego se cortó (cámara desconectada / vídeo terminado)
-                    if what == "el vídeo" && last_err.is_empty() {
-                        return; // fin del archivo sin bucle: se queda el último frame
-                    }
-                    feed.set_error(format!("Se interrumpió {what}: {last_err}"));
-                    return;
+                    Ok(end) => last_err = end.error.unwrap_or_default(),
+                    Err(e) => last_err = e,
                 }
             }
-            feed.set_error(format!("No se pudo abrir {what}: {}", if last_err.is_empty() { "sin datos".into() } else { last_err }));
+            if !stop.load(Ordering::Acquire) {
+                feed.set_error(format!("No se pudo abrir {}: {}", job.what, if last_err.is_empty() { "sin datos".into() } else { last_err }));
+            }
         });
     }
-    Proc { stop, child: child_slot, audio_id: None }
-}
-
-fn ffprobe_path(ffmpeg: &str) -> String {
-    let p = std::path::Path::new(ffmpeg);
-    match p.file_name().and_then(|n| n.to_str()) {
-        Some(n) if n.eq_ignore_ascii_case("ffmpeg.exe") => p.with_file_name("ffprobe.exe").to_string_lossy().into_owned(),
-        _ => ffmpeg.replace("ffmpeg", "ffprobe"),
-    }
-}
-
-/// (ancho, alto, tiene_audio) de un archivo multimedia.
-fn probe(ffmpeg: &str, path: &std::path::Path) -> Result<(u32, u32, bool), String> {
-    let mut cmd = Command::new(ffprobe_path(ffmpeg));
-    cmd.args(["-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "compact=p=0:nk=0"]).arg(path).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("No se encontró ffprobe (viene con FFmpeg): {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (mut w, mut h, mut audio) = (0, 0, false);
-    for line in text.lines() {
-        let kv: HashMap<&str, &str> = line.split('|').filter_map(|p| p.split_once('=')).collect();
-        match kv.get("codec_type") {
-            Some(&"video") if w == 0 => {
-                w = kv.get("width").and_then(|v| v.parse().ok()).unwrap_or(0);
-                h = kv.get("height").and_then(|v| v.parse().ok()).unwrap_or(0);
-            }
-            Some(&"audio") => audio = true,
-            _ => {}
-        }
-    }
-    if w == 0 || h == 0 {
-        let err = String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("").to_string();
-        return Err(format!("El archivo no tiene vídeo legible. {err}"));
-    }
-    Ok((w, h, audio))
+    Proc { stop, audio_id: None }
 }
 
 /// Cámaras DirectShow disponibles (nombres).
-pub fn list_cameras(ffmpeg: &str) -> Vec<String> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]).stdout(Stdio::null()).stderr(Stdio::piped());
-    no_window(&mut cmd);
-    let Ok(out) = cmd.output() else { return Vec::new() };
-    String::from_utf8_lossy(&out.stderr)
-        .lines()
-        .filter(|l| l.trim_end().ends_with("(video)"))
-        .filter_map(|l| {
-            let a = l.find('"')?;
-            let b = l.rfind('"')?;
-            (b > a).then(|| l[a + 1..b].to_string())
-        })
-        .collect()
+pub fn list_cameras() -> Vec<String> {
+    crate::avdec::list_dshow_video()
 }
 
 // ---------------------------------------------------------------- texto

@@ -13,7 +13,7 @@ mod dxgicap;
 mod wgccap;
 mod hotkeys;
 mod obsimport;
-#[cfg(feature = "libav")]
+mod avdec;
 mod libav;
 mod output;
 mod procaudio;

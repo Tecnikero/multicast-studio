@@ -36,10 +36,11 @@ ed25519-dalek = "2"
 hex = "0.4.3"
 semver = "1"
 # Codificador en proceso (bibliotecas de FFmpeg, build GPL). Compilar con `--features libav` y FFMPEG_DIR.
-ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avformat"], optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avformat", "avdevice", "swscale", "swresample"] }
 
 [features]
-libav = ["dep:ffmpeg-sys-next"]
+default = ["libav"]
+libav = []
 
 [build-dependencies]
 embed-resource = "3.0.12"

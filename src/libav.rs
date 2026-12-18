@@ -17,7 +17,8 @@ use std::time::Instant;
 use crate::config::Settings;
 use crate::output::Stats;
 
-const DLLS: [&str; 4] = ["avutil-61.dll", "swresample-7.dll", "avcodec-63.dll", "avformat-63.dll"];
+/// avfilter la carga avdevice (no se importa directamente) pero tiene que estar.
+const DLLS: [&str; 7] = ["avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "avcodec-63.dll", "avformat-63.dll", "avfilter-12.dll", "avdevice-63.dll"];
 
 /// Las DLL están junto al programa (o en el PATH) y se pueden cargar.
 pub fn available() -> bool {

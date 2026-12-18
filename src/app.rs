@@ -260,7 +260,7 @@ impl App {
         mixer.sync(&cfg.audio);
         mixer.spawn(hub.clone());
         let shared: SharedRef = Arc::new(Mutex::new(Shared { cfg, transition: None }));
-        let sources = Arc::new(Mutex::new(SourceManager::new(fps, crate::output::ffmpeg_path(&ffmpeg), mixer.clone())));
+        let sources = Arc::new(Mutex::new(SourceManager::new(fps, mixer.clone())));
         let preview = Arc::new(Mutex::new(Preview::default()));
         let stats = Arc::new(Mutex::new(CompStats::default()));
         let ctx = cc.egui_ctx.clone();
@@ -835,8 +835,7 @@ impl App {
             Some(spec) => {
                 let stale = self.stinger.as_ref().map(|s| s.spec != spec || s.finished.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true);
                 if stale && self.playing_stinger.is_none() {
-                    let ff = self.sources.lock().ffmpeg.clone();
-                    self.stinger = Some(crate::stinger::Stinger::prepare(&ff, spec));
+                    self.stinger = Some(crate::stinger::Stinger::prepare(spec));
                 }
             }
         }
@@ -1682,7 +1681,7 @@ impl App {
             let kind = it.kind.clone();
             let d0 = (it.name.clone(), it.opacity, it.flip_h);
             drop(s);
-            let cams = if matches!(kind, SourceKind::Camera { .. }) { sources::list_cameras(&self.sources.lock().ffmpeg) } else { Vec::new() };
+            let cams = if matches!(kind, SourceKind::Camera { .. }) { sources::list_cameras() } else { Vec::new() };
             let targets = if matches!(kind, SourceKind::Monitor { .. } | SourceKind::Window { .. }) { sources::list_targets() } else { Vec::new() };
             self.dialog = Some(Dialog::Properties { id, name: d0.0, opacity: d0.1, flip: d0.2, kind, cams, targets });
         }
@@ -2010,7 +2009,6 @@ impl App {
                 let mut next: Option<AddStep> = None;
                 let mut add: Option<(String, SourceKind)> = None;
                 let mut open_props = false;
-                let ffmpeg = self.sources.lock().ffmpeg.clone();
                 egui::Window::new("Añadir fuente").open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| match step {
                     AddStep::Pick => {
                         ui.label("¿Qué quieres añadir a la escena?");
@@ -2029,7 +2027,7 @@ impl App {
                                 add = Some(("Color".into(), SourceKind::Color { rgba: [124, 92, 255, 255] }));
                             }
                             if big_button(ui, " Cámara").clicked() {
-                                next = Some(AddStep::Camera { cams: sources::list_cameras(&ffmpeg), res: CAMERA_RES[0] });
+                                next = Some(AddStep::Camera { cams: sources::list_cameras(), res: CAMERA_RES[0] });
                             }
                             if big_button(ui, " Texto").clicked() {
                                 add = Some(("Texto".into(), SourceKind::Text(TextStyle::default())));
@@ -2097,7 +2095,7 @@ impl App {
                                 }
                             });
                             if ui.button("⟳").on_hover_text("Buscar cámaras").clicked() {
-                                *cams = sources::list_cameras(&ffmpeg);
+                                *cams = sources::list_cameras();
                             }
                         });
                         ui.separator();
@@ -2559,7 +2557,6 @@ impl App {
                 if save {
                     let new = (**s).clone();
                     let fps_changed = self.shared.lock().cfg.settings.fps != new.fps;
-                    self.sources.lock().ffmpeg = crate::output::ffmpeg_path(&new.ffmpeg_path);
                     self.with_cfg(|c| c.settings = new);
                     if fps_changed {
                         // reiniciar capturas con el nuevo límite de FPS
