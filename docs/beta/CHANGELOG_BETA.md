@@ -1,3 +1,9 @@
+# MultiCast Studio 0.2.0-beta.3 (beta cerrada)
+
+## Corregido
+- Copiar y pegar (Ctrl+C, Ctrl+V, Ctrl+X) no funcionaba en ningún campo: URL de servidores,
+  claves de emisión, enlaces de widgets, etc. Ya funciona en todos.
+
 # MultiCast Studio 0.2.0-beta.2 (beta cerrada)
 
 ## Nuevo
