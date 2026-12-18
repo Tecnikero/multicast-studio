@@ -62,7 +62,7 @@ fn check_scheme(u: &str) -> Result<()> {
     if l.starts_with("https://") {
         return Ok(());
     }
-    if cfg!(debug_assertions) && l.starts_with("http://127.0.0.1:") {
+    if (cfg!(debug_assertions) || cfg!(test)) && l.starts_with("http://127.0.0.1:") {
         return Ok(());
     }
     bail!("solo se admiten direcciones https")
