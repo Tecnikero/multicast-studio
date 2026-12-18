@@ -6,7 +6,7 @@
 use crate::sources::{Feed, FrameData};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -128,8 +128,9 @@ struct Sub {
     feed: Arc<Feed>,
     crop: parking_lot::Mutex<Crop>,
     stop: AtomicBool,
-    /// Frames negros seguidos (juego en pantalla completa exclusiva: DXGI no lo ve).
-    black: AtomicU32,
+    /// Último frame con imagen (no negro). En pantalla completa exclusiva DXGI no entrega
+    /// nada o solo negro: si pasa mucho sin imagen se cambia a la captura de Windows.
+    good: parking_lot::Mutex<Instant>,
 }
 
 /// Windows solo deja duplicar cada monitor UNA vez por programa: todas las fuentes de un
@@ -185,7 +186,7 @@ fn track_monitor(index: usize, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
             }
         }
     };
-    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false), black: AtomicU32::new(0) });
+    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false), good: parking_lot::Mutex::new(Instant::now()) });
     subscribe(hmon, sub.clone(), fps);
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(100));
@@ -204,7 +205,7 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
         };
         let hwnd = HWND(w.as_raw_hwnd());
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false), black: AtomicU32::new(0) });
+        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false), good: parking_lot::Mutex::new(Instant::now()) });
         subscribe(hmon, sub.clone(), fps);
         while !stop.load(Ordering::Acquire) {
             unsafe {
@@ -212,9 +213,11 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
                     break; // se cerró o se movió a otro monitor: volver a empezar
                 }
                 // ~2 s de negro con la ventana visible: probar la captura de Windows (WGC)
-                if !IsIconic(hwnd).as_bool() && sub.black.load(Ordering::Relaxed) >= fps.clamp(1, 120) * 2 {
+                if IsIconic(hwnd).as_bool() {
+                    *sub.good.lock() = Instant::now();
+                } else if is_fullscreen(hwnd) && sub.good.lock().elapsed() > Duration::from_millis(2500) {
                     sub.stop.store(true, Ordering::Release);
-                    crate::output::log_to_file(&format!("[CAPTURA] \"{title}\" sale negra con DXGI: uso la captura de Windows"));
+                    crate::output::log_to_file(&format!("[CAPTURA] \"{title}\" sin imagen con DXGI (¿pantalla completa?): uso la captura de Windows"));
                     crate::wgccap::run_window(hwnd, fps, feed, stop);
                     break;
                 }
@@ -317,10 +320,8 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                         if data.len() != (w * h * 4) as usize {
                             continue;
                         }
-                        if is_black(data) {
-                            sub.black.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            sub.black.store(0, Ordering::Relaxed);
+                        if !is_black(data) {
+                            *sub.good.lock() = Instant::now();
                         }
                         let mut px = data.to_vec();
                         crate::diag::since_bytes(crate::diag::Stage::CapCopia, t_copy, px.len());
@@ -411,4 +412,22 @@ fn is_black(data: &[u8]) -> bool {
         let o = i * 4;
         data[o] < 10 && data[o + 1] < 10 && data[o + 2] < 10
     })
+}
+
+/// ¿La ventana ocupa su monitor entero? (solo ahí se cambia de captura: una ventana normal
+/// quieta tampoco entrega frames nuevos y no debe cambiar)
+fn is_fullscreen(hwnd: HWND) -> bool {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom
+    }
 }

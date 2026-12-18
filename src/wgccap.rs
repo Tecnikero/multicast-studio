@@ -66,12 +66,14 @@ pub fn run_window(hwnd: HWND, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
         Err(_) => match Cap::start_free_threaded(mk(DrawBorderSettings::Default)) {
             Ok(c) => c,
             Err(e) => {
+                crate::output::log_to_file(&format!("[CAPTURA] la captura de Windows falló: {e}"));
                 feed.set_error(format!("No se pudo capturar la ventana: {e}"));
                 std::thread::sleep(Duration::from_secs(2));
                 return;
             }
         },
     };
+    crate::output::log_to_file("[CAPTURA] captura de Windows iniciada");
     while !stop.load(Ordering::Acquire) && unsafe { IsWindow(Some(hwnd)).as_bool() } && !ctl.is_finished() {
         std::thread::sleep(Duration::from_millis(100));
     }
