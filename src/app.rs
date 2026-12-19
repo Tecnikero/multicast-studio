@@ -222,6 +222,9 @@ pub struct App {
     ev_demo: Vec<crate::chat::ChatEvent>,
     hotkeys: crate::hotkeys::Hotkeys,
     hk_open: bool,
+    /// Icono de micrófono silenciado (vista previa) y estado mostrado en la barra de tareas.
+    mute_tex: Option<egui::TextureHandle>,
+    taskbar_muted: Option<bool>,
     upd: Arc<Mutex<UpdState>>,
     upd_hidden: bool,
     /// Instalador verificado que se abrirá al cerrar la app.
@@ -329,6 +332,8 @@ impl App {
                 crate::hotkeys::Hotkeys::start(move || c.request_repaint())
             },
             hk_open: false,
+            mute_tex: None,
+            taskbar_muted: None,
             upd: Arc::new(Mutex::new(UpdState::Idle)),
             upd_hidden: false,
             install_on_exit: None,
@@ -1118,6 +1123,22 @@ impl App {
         let painter = ui.painter_at(rect.expand(6.0));
         painter.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
         painter.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        // aviso grande: micrófono silenciado (solo en la app, no sale en la emisión)
+        if self.mic_muted_warning() {
+            let mtex = self
+                .mute_tex
+                .get_or_insert_with(|| {
+                    let n = 128;
+                    ui.ctx().load_texture("mic-silenciado", egui::ColorImage::from_rgba_unmultiplied([n, n], &mic_off_rgba(n)), egui::TextureOptions::LINEAR)
+                })
+                .id();
+            let h = (rect.height() * 0.16).clamp(44.0, 96.0);
+            let band = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y), Vec2::new(rect.width(), h));
+            painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(150, 20, 30, 215));
+            let icon = Rect::from_min_size(Pos2::new(band.min.x + h * 0.15, band.min.y + h * 0.1), Vec2::splat(h * 0.8));
+            painter.image(mtex, icon, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.text(Pos2::new(icon.max.x + h * 0.2, band.center().y), egui::Align2::LEFT_CENTER, "MICRÓFONO SILENCIADO", egui::FontId::proportional((h * 0.42).max(16.0)), Color32::WHITE);
+        }
 
         let to_canvas = |p: Pos2| Pos2::new((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
         let to_screen = |x: f32, y: f32| Pos2::new(rect.min.x + x * k, rect.min.y + y * k);
@@ -2520,6 +2541,9 @@ impl App {
                         });
                         ui.end_row();
                         section(ui, "Avanzado");
+                        ui.label("Micrófono silenciado");
+                        ui.checkbox(&mut s.mute_warning, "Avisar en grande y en la barra de tareas").on_hover_text("Muestra un aviso sobre la vista previa y un icono en la barra de tareas mientras un micrófono esté silenciado. No sale en la emisión.");
+                        ui.end_row();
                         ui.label("Actualizaciones");
                         ui.checkbox(&mut s.update_check, "Buscar al iniciar").on_hover_text("Solo consulta si hay una versión nueva; no envía datos tuyos");
                         ui.end_row();
@@ -3413,6 +3437,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let _diag = crate::diag::scope(crate::diag::Stage::Interfaz);
         let ctx = ui.ctx().clone();
+        {
+            let muted = self.mic_muted_warning();
+            if self.taskbar_muted != Some(muted) {
+                self.taskbar_muted = Some(muted);
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(h) = _frame.window_handle()
+                    && let RawWindowHandle::Win32(w) = h.as_raw()
+                {
+                    set_taskbar_muted(w.hwnd.get(), muted);
+                }
+            }
+        }
         if crate::diag::on() {
             for c in ctx.repaint_causes() {
                 crate::diag::repaint_cause(c.file, c.line);
@@ -3790,6 +3826,101 @@ fn style(ctx: &egui::Context) {
     });
 }
 
+impl App {
+    /// ¿Hay que avisar? Opción activa y algún micrófono (entrada) silenciado o a volumen 0,
+    /// o el máster silenciado.
+    fn mic_muted_warning(&self) -> bool {
+        let g = self.shared.lock();
+        let cfg = &g.cfg;
+        if !cfg.settings.mute_warning {
+            return false;
+        }
+        let off = |f: &crate::config::Fader| f.muted || f.volume <= 0.0;
+        off(&cfg.audio.master) || cfg.audio.sources.iter().any(|s| matches!(s.kind, crate::config::AudioKind::Input { .. }) && off(&s.fader))
+    }
+}
+
+/// Icono de micrófono tachado: círculo rojo, micrófono blanco y raya. RGBA sin premultiplicar.
+fn mic_off_rgba(n: usize) -> Vec<u8> {
+    let s = n as f32 / 32.0;
+    let mut px = vec![0u8; n * n * 4];
+    let seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+    };
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = ((x as f32 + 0.5) / s, (y as f32 + 0.5) / s);
+            let r = ((fx - 16.0).powi(2) + (fy - 16.0).powi(2)).sqrt();
+            let a = (15.5 - r).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            // micrófono: cápsula, arco del soporte, pie y base
+            let capsule = 3.6 - seg(fx, fy, 16.0, 9.5, 16.0, 14.0);
+            let arc = if fy >= 14.0 { 1.0 - ((((fx - 16.0).powi(2) + (fy - 14.0).powi(2)).sqrt() - 6.5).abs()) } else { -1.0 };
+            let stem = 1.0 - seg(fx, fy, 16.0, 20.5, 16.0, 24.0);
+            let base = 1.0 - seg(fx, fy, 12.5, 24.0, 19.5, 24.0);
+            let slash = 1.4 - seg(fx, fy, 8.5, 8.5, 23.5, 23.5);
+            let w = capsule.max(arc).max(stem).max(base).max(slash).clamp(0.0, 1.0);
+            let o = (y * n + x) * 4;
+            let mix = |bg: f32| (bg * (1.0 - w) + 255.0 * w) as u8;
+            px[o] = mix(205.0);
+            px[o + 1] = mix(35.0);
+            px[o + 2] = mix(45.0);
+            px[o + 3] = (a * 255.0) as u8;
+        }
+    }
+    px
+}
+
+/// Pone o quita el icono de micrófono silenciado sobre el botón de la barra de tareas.
+fn set_taskbar_muted(hwnd: isize, muted: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(tb) = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) else { return };
+        if tb.HrInit().is_err() {
+            return;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        if !muted {
+            let _ = tb.SetOverlayIcon(hwnd, HICON::default(), windows::core::w!(""));
+            return;
+        }
+        let n = 32usize;
+        let rgba = mic_off_rgba(n);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: n as i32, biHeight: -(n as i32), biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, n * n * 4);
+        for i in 0..n * n {
+            let a = rgba[i * 4 + 3] as u32;
+            // BGRA premultiplicado
+            dst[i * 4] = (rgba[i * 4 + 2] as u32 * a / 255) as u8;
+            dst[i * 4 + 1] = (rgba[i * 4 + 1] as u32 * a / 255) as u8;
+            dst[i * 4 + 2] = (rgba[i * 4] as u32 * a / 255) as u8;
+            dst[i * 4 + 3] = a as u8;
+        }
+        let mask = CreateBitmap(n as i32, n as i32, 1, 1, None);
+        let ii = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        if let Ok(icon) = CreateIconIndirect(&ii) {
+            let _ = tb.SetOverlayIcon(hwnd, icon, windows::core::w!("Micrófono silenciado"));
+            let _ = DestroyIcon(icon);
+        }
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+    }
+}
+
 // accesos usados por la prueba automática
 impl App {
     pub fn shared_ref(&self) -> &SharedRef {
@@ -3887,5 +4018,18 @@ fn clipboard_text() -> Option<String> {
         })();
         let _ = CloseClipboard();
         out
+    }
+}
+
+#[cfg(test)]
+mod mute_icon_tests {
+    #[test]
+    fn mic_off_icon_renders() {
+        let n = 128;
+        let px = super::mic_off_rgba(n);
+        assert_eq!(px.len(), n * n * 4);
+        if let Ok(p) = std::env::var("MCS_ICON_PNG") {
+            image::save_buffer(p, &px, n as u32, n as u32, image::ColorType::Rgba8).unwrap();
+        }
     }
 }

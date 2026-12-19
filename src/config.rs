@@ -357,6 +357,8 @@ pub struct Settings {
     pub stinger_point_ms: u32,
     /// FPS de la vista previa (la emisión no se ve afectada). 0 = sin vista previa.
     pub preview_fps: u32,
+    /// Aviso grande y en la barra de tareas cuando el micrófono está silenciado.
+    pub mute_warning: bool,
 }
 
 impl Default for Settings {
@@ -378,6 +380,7 @@ impl Default for Settings {
             preview_fps: 30,
             transition_ms: 300,
             update_check: true,
+            mute_warning: true,
         }
     }
 }
