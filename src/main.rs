@@ -10,6 +10,8 @@ mod config;
 mod diag;
 mod docks;
 mod dxgicap;
+mod chatauth;
+mod tiktok;
 mod wgccap;
 mod hotkeys;
 mod obsimport;

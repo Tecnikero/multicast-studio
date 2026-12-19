@@ -20,6 +20,7 @@ pub enum Platform {
     Kick,
     Twitch,
     YouTube,
+    TikTok,
 }
 
 impl Platform {
@@ -28,6 +29,7 @@ impl Platform {
             Platform::Kick => "K",
             Platform::Twitch => "T",
             Platform::YouTube => "Y",
+            Platform::TikTok => "TT",
         }
     }
     pub fn color(self) -> [u8; 3] {
@@ -35,6 +37,7 @@ impl Platform {
             Platform::Kick => [83, 252, 24],
             Platform::Twitch => [145, 70, 255],
             Platform::YouTube => [255, 48, 48],
+            Platform::TikTok => [37, 244, 238],
         }
     }
     pub fn name(self) -> &'static str {
@@ -42,6 +45,7 @@ impl Platform {
             Platform::Kick => "Kick",
             Platform::Twitch => "Twitch",
             Platform::YouTube => "YouTube",
+            Platform::TikTok => "TikTok",
         }
     }
 }
@@ -137,7 +141,7 @@ pub struct ChatState {
 }
 
 impl ChatState {
-    fn push(&mut self, m: ChatMsg) {
+    pub(crate) fn push(&mut self, m: ChatMsg) {
         if self.msgs.len() >= MAX_MSGS {
             self.msgs.pop_front();
         }
@@ -151,7 +155,7 @@ impl ChatState {
         self.events.push_back(e);
         self.version += 1;
     }
-    fn set_status(&mut self, p: Platform, s: impl Into<String>) {
+    pub(crate) fn set_status(&mut self, p: Platform, s: impl Into<String>) {
         let s = s.into();
         match self.status.iter_mut().find(|x| x.0 == p) {
             Some(x) => x.1 = s,
@@ -181,7 +185,7 @@ impl Chat {
         let state = Arc::new(Mutex::new(ChatState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let cfg = cfg.normalized();
-        for (p, ch) in [(Platform::Kick, cfg.kick.clone()), (Platform::Twitch, cfg.twitch.clone()), (Platform::YouTube, cfg.youtube.clone())] {
+        for (p, ch) in [(Platform::Kick, cfg.kick.clone()), (Platform::Twitch, cfg.twitch.clone()), (Platform::YouTube, cfg.youtube.clone()), (Platform::TikTok, cfg.tiktok.clone())] {
             if ch.is_empty() {
                 continue;
             }
@@ -197,6 +201,7 @@ impl Chat {
                             Platform::Kick => run_kick(&ch, &st, &sp, &n),
                             Platform::Twitch => run_twitch(&ch, &st, &sp, &n),
                             Platform::YouTube => run_youtube(&ch, &st, &sp, &n),
+                            Platform::TikTok => crate::tiktok::run(&ch, &st, &sp, &n),
                         };
                         if sp.load(Ordering::Acquire) {
                             break;

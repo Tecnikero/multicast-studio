@@ -429,6 +429,8 @@ pub struct Config {
     pub audio: AudioConfig,
     pub layout: LayoutCfg,
     pub chat: ChatCfg,
+    /// Apps de desarrollador para escribir en el chat (Twitch, Kick).
+    pub chat_apps: ChatApps,
     pub hotkeys: Vec<Hotkey>,
 }
 
@@ -456,6 +458,18 @@ pub struct Hotkey {
     pub key: u32,
 }
 
+/// Apps registradas en Twitch y Kick para iniciar sesión y escribir en el chat. El ID de cliente
+/// no es secreto; el secreto de Kick se guarda cifrado (DPAPI) como las claves de emisión.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ChatApps {
+    pub twitch_client_id: String,
+    pub kick_client_id: String,
+    pub kick_secret_enc: String,
+    #[serde(skip)]
+    pub kick_secret: String,
+}
+
 /// Chat nativo: canales a leer (vacío = no conectar).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -464,6 +478,8 @@ pub struct ChatCfg {
     pub twitch: String,
     /// Canal (@nombre, enlace del canal) o enlace/ID del directo.
     pub youtube: String,
+    /// @usuario de TikTok.
+    pub tiktok: String,
 }
 
 impl ChatCfg {
@@ -473,10 +489,11 @@ impl ChatCfg {
             kick: self.kick.trim().trim_start_matches('@').to_lowercase(),
             twitch: self.twitch.trim().trim_start_matches('#').to_lowercase(),
             youtube: self.youtube.trim().to_string(),
+            tiktok: self.tiktok.trim().trim_start_matches('@').to_lowercase(),
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.kick.trim().is_empty() && self.twitch.trim().is_empty() && self.youtube.trim().is_empty()
+        self.kick.trim().is_empty() && self.twitch.trim().is_empty() && self.youtube.trim().is_empty() && self.tiktok.trim().is_empty()
     }
 }
 
@@ -650,6 +667,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             layout: LayoutCfg::default(),
             chat: ChatCfg::default(),
+            chat_apps: ChatApps::default(),
             hotkeys: Vec::new(),
         }
     }
@@ -694,6 +712,9 @@ impl Config {
                 None => {}
             }
         }
+        if let Some(k) = dpapi::decrypt_hex(&cfg.chat_apps.kick_secret_enc) {
+            cfg.chat_apps.kick_secret = k;
+        }
         cfg.layout.fix();
         cfg
     }
@@ -705,6 +726,11 @@ impl Config {
                 continue; // conservar la cifrada que no se pudo leer
             }
             d.key_enc = if d.key.is_empty() { String::new() } else { dpapi::encrypt_hex(&d.key)? };
+        }
+        if copy.chat_apps.kick_secret.is_empty() {
+            copy.chat_apps.kick_secret_enc.clear();
+        } else if dpapi::decrypt_hex(&copy.chat_apps.kick_secret_enc).as_deref() != Some(copy.chat_apps.kick_secret.as_str()) {
+            copy.chat_apps.kick_secret_enc = dpapi::encrypt_hex(&copy.chat_apps.kick_secret)?;
         }
         let path = Self::path();
         if let Some(dir) = path.parent() {

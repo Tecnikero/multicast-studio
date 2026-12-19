@@ -2375,6 +2375,7 @@ dependencies = [
  "egui-wgpu",
  "embed-resource",
  "ffmpeg-sys-next",
+ "flate2",
  "hex",
  "image",
  "native-tls",

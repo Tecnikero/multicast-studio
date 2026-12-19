@@ -199,6 +199,10 @@ pub struct App {
     save_due: Option<Instant>,
     encoders: (bool, Vec<Encoder>),
     selftest: Option<crate::selftest::SelfTest>,
+    chat_auth: crate::chatauth::Auth,
+    chat_input: String,
+    /// None = todas las plataformas con sesión
+    chat_target: Option<crate::chat::Platform>,
     pub mixer: Arc<Mixer>,
     meters: HashMap<u64, [f32; 2]>,
     master_meter: [f32; 2],
@@ -311,6 +315,9 @@ impl App {
             save_due: None,
             encoders: crate::output::available_encoders(),
             selftest: crate::selftest::SelfTest::from_env(),
+            chat_auth: crate::chatauth::Auth::load(),
+            chat_input: String::new(),
+            chat_target: None,
             mixer,
             meters: HashMap::new(),
             master_meter: [0.0; 2],
@@ -3164,12 +3171,7 @@ impl App {
         let st = chat.state.lock();
         for (p, s) in &st.status {
             let ok = s.starts_with("conectado") && !s.starts_with("conectando");
-            let [r, g, b] = p.color();
-            let col = if ok { Color32::from_rgb(r, g, b) } else { Color32::from_gray(70) };
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(2), col);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, p.tag(), egui::FontId::proportional(10.0), if ok { Color32::BLACK } else { Color32::from_gray(160) });
-            resp.on_hover_text(format!("{}: {s}", p.name()));
+            platform_badge(ui, *p, ok).on_hover_text(format!("{}: {s}", p.name()));
         }
     }
 
@@ -3180,7 +3182,13 @@ impl App {
             ui.spacing_mut().item_spacing.x = 3.0;
             self.chat_status_badges(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                use crate::chat::Platform as CP;
                 let shared = self.shared.clone();
+                let auth = self.chat_auth.clone();
+                let notify: crate::chat::Notify = {
+                    let c = ui.ctx().clone();
+                    Arc::new(move || c.request_repaint())
+                };
                 let mut changed = false;
                 Self::options_menu(ui, "Opciones", |ui| {
                     ui.label(egui::RichText::new("CANALES").size(11.0).color(MUTED));
@@ -3197,12 +3205,70 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.youtube).hint_text("@canal o enlace del directo").desired_width(200.0));
                         ui.end_row();
                         ui.label("TikTok");
-                        ui.label(egui::RichText::new("próximamente").color(MUTED));
+                        ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.tiktok).hint_text("@usuario").desired_width(200.0));
                         ui.end_row();
                     });
                     changed = before != s.cfg.chat;
                     drop(s);
-                    ui.label(egui::RichText::new("Solo lectura. Con YouTube basta el @canal: se conecta solo cuando empieza el directo.").color(MUTED).size(11.0));
+                    ui.label(egui::RichText::new("Con YouTube y TikTok basta el @canal: se conecta solo cuando empieza el directo.").color(MUTED).size(11.0));
+                    ui.separator();
+                    ui.label(egui::RichText::new("CUENTAS PARA ESCRIBIR").size(11.0).color(MUTED));
+                    let apps = shared.lock().cfg.chat_apps.clone();
+                    for p in [CP::Twitch, CP::Kick] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(p.name()).strong());
+                            let login = auth.0.lock().clone_login(p);
+                            if let Some(name) = auth.logged(p) {
+                                ui.label(egui::RichText::new(format!("como {name}")).color(Color32::from_rgb(120, 200, 120)));
+                                if ui.small_button("Cerrar sesión").clicked() {
+                                    auth.logout(p);
+                                }
+                            } else if let crate::chatauth::Login::Waiting(t, code) = &login {
+                                ui.label(egui::RichText::new(t).color(MUTED));
+                                if ui.small_button("Cancelar").clicked() {
+                                    auth.0.lock().set(p, crate::chatauth::Login::Idle);
+                                }
+                                if let Some((uri, code)) = code {
+                                    ui.end_row();
+                                    if ui.link(egui::RichText::new(format!("Código: {code}")).strong().size(14.0)).on_hover_text(uri.as_str()).clicked() {
+                                        open_url(uri);
+                                    }
+                                }
+                            } else {
+                                if ui.button("Iniciar sesión").clicked() {
+                                    let n = notify.clone();
+                                    match p {
+                                        CP::Twitch => {
+                                            let cid = if apps.twitch_client_id.trim().is_empty() { crate::chatauth::TWITCH_CLIENT_ID.to_string() } else { apps.twitch_client_id.trim().to_string() };
+                                            auth.login_twitch(cid, n);
+                                        }
+                                        _ => auth.login_kick(apps.kick_client_id.trim().to_string(), apps.kick_secret.trim().to_string(), n),
+                                    }
+                                }
+                                if let crate::chatauth::Login::Error(e) = &login {
+                                    ui.label(egui::RichText::new(e).color(Color32::from_rgb(230, 110, 110)).size(11.0));
+                                }
+                            }
+                        });
+                    }
+                    ui.collapsing("Apps de desarrollador", |ui| {
+                        let mut s = shared.lock();
+                        let before = s.cfg.chat_apps.clone();
+                        egui::Grid::new("chat_apps").num_columns(2).show(ui, |ui| {
+                            ui.label("Twitch: ID de cliente");
+                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.twitch_client_id).desired_width(180.0));
+                            ui.end_row();
+                            ui.label("Kick: ID de cliente");
+                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_client_id).desired_width(180.0));
+                            ui.end_row();
+                            ui.label("Kick: secreto");
+                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_secret).password(true).desired_width(180.0));
+                            ui.end_row();
+                        });
+                        changed |= before != s.cfg.chat_apps;
+                        drop(s);
+                        ui.label(egui::RichText::new(format!("Twitch: app de tipo «Público». Kick: dirección de vuelta {}", crate::chatauth::KICK_REDIRECT)).color(MUTED).size(10.5));
+                    });
                     ui.separator();
                     if ui.button("Vaciar el chat").clicked() {
                         clear = true;
@@ -3227,21 +3293,74 @@ impl App {
         }
         let Some(chat) = &self.chat else { return };
         let st = chat.state.lock();
-        egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).max_height((ui.available_height() - 34.0).max(40.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             for m in &st.msgs {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let [r, g, b] = m.platform.color();
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, m.platform.tag(), egui::FontId::proportional(10.0), Color32::BLACK);
+                    platform_badge(ui, m.platform, true);
                     let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
                     ui.label(egui::RichText::new(&m.user).strong().color(col));
                     ui.label(&m.text);
                 });
             }
         });
+        drop(st);
+        self.chat_send_bar(ui);
+    }
+
+    /// Barra para escribir: [destino ▾] [texto] [Enviar]. Solo Twitch y Kick admiten escribir.
+    fn chat_send_bar(&mut self, ui: &mut egui::Ui) {
+        use crate::chat::Platform as CP;
+        let logged: Vec<CP> = [CP::Twitch, CP::Kick].into_iter().filter(|p| self.chat_auth.logged(*p).is_some()).collect();
+        if let Some(t) = self.chat_target
+            && !logged.contains(&t)
+        {
+            self.chat_target = None;
+        }
+        let label = |t: Option<CP>| t.map(|p| p.name().to_string()).unwrap_or_else(|| "Todas".into());
+        let mut send = false;
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            egui::ComboBox::from_id_salt("chat_target").width(78.0).selected_text(label(self.chat_target)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.chat_target, None, "Todas");
+                for p in [CP::Kick, CP::Twitch, CP::YouTube, CP::TikTok] {
+                    let ok = logged.contains(&p);
+                    let txt = match p {
+                        CP::YouTube | CP::TikTok => format!("{} (solo lectura)", p.name()),
+                        _ if !ok => format!("{} (inicia sesión)", p.name()),
+                        _ => p.name().to_string(),
+                    };
+                    ui.add_enabled_ui(ok, |ui| {
+                        ui.selectable_value(&mut self.chat_target, Some(p), txt);
+                    });
+                }
+            });
+            let hint = if logged.is_empty() { "Inicia sesión en Opciones para escribir" } else { "Escribe un mensaje…" };
+            let w = (ui.available_width() - 62.0).max(60.0);
+            let r = ui.add_enabled(!logged.is_empty(), egui::TextEdit::singleline(&mut self.chat_input).hint_text(hint).char_limit(500).desired_width(w));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                send = true;
+                r.request_focus();
+            }
+            send |= ui.add_enabled(!logged.is_empty() && !self.chat_input.trim().is_empty(), egui::Button::new("Enviar")).clicked();
+        });
+        if send && !self.chat_input.trim().is_empty() {
+            let to = self.chat_target.map(|p| vec![p]).unwrap_or(logged);
+            let (apps, chans) = {
+                let s = self.shared.lock();
+                (s.cfg.chat_apps.clone(), s.cfg.chat.clone())
+            };
+            let c = ui.ctx().clone();
+            self.chat_auth.send(to, apps, chans, std::mem::take(&mut self.chat_input).trim().to_string(), Arc::new(move || c.request_repaint()));
+        }
+        if let Some((msg, ok, t)) = self.chat_auth.0.lock().last.clone()
+            && t.elapsed() < std::time::Duration::from_secs(if ok { 3 } else { 10 })
+        {
+            ui.label(egui::RichText::new(msg).size(10.5).color(if ok { MUTED } else { Color32::from_rgb(230, 110, 110) }));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
 
     /// Panel de eventos (follows, subs, regalos, raids, bits…), aparte del chat, en tarjetas.
@@ -3346,10 +3465,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     ui.label(egui::RichText::new(&e.user).strong().size(13.5).color(Color32::WHITE));
-                                    let [pr, pg, pb] = e.platform.color();
-                                    let (br, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                    ui.painter().rect_filled(br, CornerRadius::same(2), Color32::from_rgb(pr, pg, pb));
-                                    ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, e.platform.tag(), egui::FontId::proportional(9.5), Color32::BLACK);
+                                    platform_badge(ui, e.platform, true);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(egui::RichText::new(&e.time).size(10.5).color(MUTED));
                                     });
@@ -3823,7 +3939,17 @@ fn fmt_time(d: Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-fn open_url(url: &str) {
+/// Cuadrito con la letra de la plataforma (atenuado si `on` es false).
+fn platform_badge(ui: &mut egui::Ui, p: crate::chat::Platform, on: bool) -> egui::Response {
+    let [r, g, b] = p.color();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(if p.tag().len() > 1 { 18.0 } else { 14.0 }, 14.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(2), if on { Color32::from_rgb(r, g, b) } else { Color32::from_gray(70) });
+    let fs = if p.tag().len() > 1 { 8.5 } else { 10.0 };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, p.tag(), egui::FontId::proportional(fs), if on { Color32::BLACK } else { Color32::from_gray(160) });
+    resp
+}
+
+pub(crate) fn open_url(url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") {
         let _ = std::process::Command::new("explorer").arg(url).spawn();
     }

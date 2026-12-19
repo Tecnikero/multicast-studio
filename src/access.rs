@@ -64,7 +64,7 @@ pub fn data_dir() -> PathBuf {
     crate::config::Config::path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn random_hex32() -> Result<String> {
+pub(crate) fn random_hex32() -> Result<String> {
     use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
     let mut b = [0u8; 32];
     unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().context("sin generador aleatorio del sistema")?;
