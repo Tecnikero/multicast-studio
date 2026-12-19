@@ -1,3 +1,15 @@
+# MultiCast Studio 0.2.0-beta.4 (beta cerrada)
+
+## Nuevo
+- Aviso de **micrófono silenciado**: franja roja grande sobre la vista previa (no sale en la
+  emisión) y un icono en la barra de tareas. Se desactiva en Ajustes → Avanzado.
+- Menos consumo con la ventana minimizada (sin emitir): la vista previa casi se detiene.
+  Los vídeos de fondo que no se ven ya no gastan CPU en convertirse.
+
+## Corregido
+- Pequeños tirones en la emisión: fotogramas repetidos y descartados en pareja por la
+  variación normal del reloj del escritorio.
+
 # MultiCast Studio 0.2.0-beta.3 (beta cerrada)
 
 ## Corregido
