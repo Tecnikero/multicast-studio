@@ -38,6 +38,9 @@ pub struct Opts<'a> {
     pub realtime: bool,
     pub looped: bool,
     pub threads: u32,
+    /// Si devuelve false, el fotograma se decodifica (el reloj y el bucle siguen) pero no se
+    /// convierte ni se entrega: nadie lo está mostrando.
+    pub want: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 fn err_str(e: c_int) -> String {
@@ -260,6 +263,10 @@ pub fn run(o: &Opts, stop: &AtomicBool, on_frame: &mut dyn FnMut(Vec<u8>) -> boo
                                     clock = Some((t, now));
                                 }
                             }
+                            if !o.want.is_none_or(|f| f()) {
+                                frames += 1;
+                                continue;
+                            }
                             if let Some(buf) = st.convert(o, w, h) {
                                 frames += 1;
                                 if !on_frame(buf) {
@@ -417,7 +424,7 @@ mod tests {
         let f = make("v.mp4", &["-f", "lavfi", "-i", "testsrc=s=320x240:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1", "-c:v", "libx264", "-c:a", "aac"]);
         assert_eq!(probe(&f).unwrap(), (320, 240, true));
         let stop = AtomicBool::new(false);
-        let o = Opts { url: &f, format: None, input_opts: vec![], decoder: None, width: 160, height: 120, out: OutFmt::Rgba, fit: Fit::Stretch, realtime: true, looped: true, threads: 0 };
+        let o = Opts { url: &f, format: None, input_opts: vec![], decoder: None, width: 160, height: 120, out: OutFmt::Rgba, fit: Fit::Stretch, realtime: true, looped: true, threads: 0, want: None };
         let (mut frames, mut samples) = (0u32, 0usize);
         let t0 = Instant::now();
         let mut on_frame = |b: Vec<u8>| {
@@ -442,7 +449,7 @@ mod tests {
         let url = f.to_string_lossy().into_owned();
         assert_eq!(probe(&url).unwrap(), (640, 360, true));
         let stop = AtomicBool::new(false);
-        let o = Opts { url: &url, format: None, input_opts: vec![], decoder: None, width: 320, height: 180, out: OutFmt::Rgba, fit: Fit::Stretch, realtime: false, looped: false, threads: 0 };
+        let o = Opts { url: &url, format: None, input_opts: vec![], decoder: None, width: 320, height: 180, out: OutFmt::Rgba, fit: Fit::Stretch, realtime: false, looped: false, threads: 0, want: None };
         let mut samples = 0usize;
         let mut on_frame = |_b: Vec<u8>| true;
         let mut on_audio = |s: &[f32]| samples += s.len() / 2;
@@ -457,7 +464,7 @@ mod tests {
     fn webm_alpha_to_yuva() {
         let f = make("a.webm", &["-f", "lavfi", "-i", "color=c=red@0.5:s=64x64:r=30:d=0.5,format=yuva420p", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"]);
         let stop = AtomicBool::new(false);
-        let o = Opts { url: &f, format: None, input_opts: vec![], decoder: Some("libvpx-vp9"), width: 32, height: 32, out: OutFmt::Yuva420p, fit: Fit::Stretch, realtime: false, looped: false, threads: 2 };
+        let o = Opts { url: &f, format: None, input_opts: vec![], decoder: Some("libvpx-vp9"), width: 32, height: 32, out: OutFmt::Yuva420p, fit: Fit::Stretch, realtime: false, looped: false, threads: 2, want: None };
         let mut alpha = Vec::new();
         let mut on_frame = |b: Vec<u8>| {
             assert_eq!(b.len(), 32 * 32 * 5 / 2);
@@ -479,7 +486,7 @@ mod tests {
         for c in cams {
             let url = format!("video={c}");
             let stop = AtomicBool::new(false);
-            let o = Opts { url: &url, format: Some("dshow"), input_opts: vec![("rtbufsize", "100M".into())], decoder: None, width: 320, height: 180, out: OutFmt::Rgba, fit: Fit::Pad, realtime: false, looped: false, threads: 0 };
+            let o = Opts { url: &url, format: Some("dshow"), input_opts: vec![("rtbufsize", "100M".into())], decoder: None, width: 320, height: 180, out: OutFmt::Rgba, fit: Fit::Pad, realtime: false, looped: false, threads: 0, want: None };
             let t0 = Instant::now();
             let mut n = 0;
             let mut on_frame = |b: Vec<u8>| {

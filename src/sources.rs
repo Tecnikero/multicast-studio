@@ -401,6 +401,7 @@ fn spawn_reader(job: Job, feed: Arc<Feed>, audio: Option<Arc<crate::audio::Input
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
+                let want = || feed.wanted();
                 let o = crate::avdec::Opts {
                     url: &job.url,
                     format: job.format,
@@ -413,6 +414,7 @@ fn spawn_reader(job: Job, feed: Arc<Feed>, audio: Option<Arc<crate::audio::Input
                     realtime: job.realtime,
                     looped: job.looped,
                     threads: 0,
+                    want: Some(&want),
                 };
                 let (w, h) = (job.w, job.h);
                 let mut on_frame = |buf: Vec<u8>| {

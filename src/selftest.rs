@@ -39,6 +39,9 @@ impl SelfTest {
         if self.obs {
             return self.tick_obs(app, ctx);
         }
+        if std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("bench") {
+            return self.tick_bench(app, ctx);
+        }
         let t = self.start.elapsed().as_secs_f32();
         ctx.request_repaint();
         let out = self.dir.to_string_lossy().replace('\\', "/");
@@ -400,6 +403,65 @@ impl SelfTest {
             6 if t > 7.5 => {
                 self.log(format!("ciclo {} de {n} hecho · {}", i + 1, app.output_debug().chars().take(120).collect::<String>()));
                 self.cycles = Some((i + 1, 0, Instant::now()));
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+impl SelfTest {
+    /// Prueba de consumo (MCS_SELFTEST_MODE=bench): pantalla 1 en reposo 20 s, luego emisión a un
+    /// archivo + grabación 30 s. El consumo se mide desde fuera (marcas «FASE» en la salida).
+    fn tick_bench(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let t = self.start.elapsed().as_secs_f32();
+        let secs = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (idle, live) = (secs("MCS_BENCH_IDLE", 20.0), secs("MCS_BENCH_LIVE", 30.0));
+        match self.step {
+            0 if t > 2.0 => {
+                app.add_item("Pantalla 1".into(), SourceKind::Monitor { index: 1, name: String::new() });
+                {
+                    let mut s = app_shared(app).lock();
+                    s.cfg.settings.record_path = self.dir.clone();
+                    let mut d = self.file_destinations();
+                    d.truncate(1);
+                    s.cfg.destinations = d;
+                }
+                app.mark_dirty();
+                self.log(format!("diagnóstico: {:?}", crate::diag::start()));
+                self.log("FASE reposo");
+                self.step = 1;
+            }
+            1 if t > 2.0 + idle => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.log("FASE minimizada");
+                // minimizada, egui no llama a la interfaz: restaurar desde otro hilo
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    let h = crate::compositor::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(windows::Win32::Foundation::HWND(h as *mut _), windows::Win32::UI::WindowsAndMessaging::SW_RESTORE);
+                    }
+                });
+                self.step = 2;
+            }
+            2 if t > 17.5 + idle => {
+                app.start_output(Kind::Stream);
+                app.start_output(Kind::Record);
+                self.log("FASE directo");
+                self.step = 3;
+            }
+            3 if t > 17.0 + idle + live => {
+                self.log(app.output_debug());
+                app.outputs_stop_all();
+                self.log("FASE fin");
+                self.log(format!("diagnóstico guardado: {:?}", crate::diag::stop()));
+                self.step = 4;
+            }
+            4 if t > 20.0 + idle + live => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return true;
             }
             _ => {}
         }

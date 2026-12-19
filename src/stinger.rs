@@ -87,6 +87,7 @@ fn run(spec: &StingerSpec, feed: &Feed, ready: &AtomicBool, go: mpsc::Receiver<(
         realtime: false,
         looped: false,
         threads: 2,
+        want: None,
     };
     let frame = Duration::from_secs_f64(1.0 / spec.fps.max(1) as f64);
     let mut t0 = None::<Instant>;

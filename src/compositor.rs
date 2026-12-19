@@ -690,6 +690,14 @@ impl Nv12Pool {
 }
 
 /// Lanza el hilo del compositor.
+/// Ventana principal (HWND): minimizada y sin emitir ni grabar, nadie ve la vista previa.
+pub static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn ui_minimized() -> bool {
+    let h = MAIN_HWND.load(Ordering::Relaxed);
+    h != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(windows::Win32::Foundation::HWND(h as *mut _)).as_bool() }
+}
+
 pub fn spawn(
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -718,6 +726,8 @@ pub fn spawn(
                     // la vista previa no muestra más FPS que los suyos)
                     if want {
                         canvas
+                    } else if ui_minimized() {
+                        1 // minimizada: casi nada (las fuentes dejan de convertir y copiar frames)
                     } else {
                         s.cfg.settings.preview_fps.clamp(5, canvas)
                     }
@@ -755,7 +765,14 @@ pub fn spawn(
                 next += frame;
                 let now = Instant::now();
                 if next > now {
-                    std::thread::sleep(next - now);
+                    // minimizada: dormir a trozos para volver enseguida al restaurar o al emitir
+                    while Instant::now() < next {
+                        std::thread::sleep((next - Instant::now()).min(Duration::from_millis(50)));
+                        if fps == 1 && (hub.active() || !ui_minimized()) {
+                            next = Instant::now();
+                            break;
+                        }
+                    }
                 } else {
                     if now - next > frame {
                         crate::diag::event(crate::diag::Stage::CompAtraso, 1, 0); // vuelta más larga que un fotograma

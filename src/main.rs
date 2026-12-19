@@ -63,6 +63,13 @@ pub fn restart_if_live() {
 }
 
 fn main() -> eframe::Result {
+    // la prueba automática nunca toca el perfil real: sin MCS_CONFIG_DIR usa uno dentro de su carpeta
+    if let Ok(dir) = std::env::var("MCS_SELFTEST_DIR")
+        && std::env::var_os("MCS_CONFIG_DIR").is_none()
+    {
+        // SAFETY: al principio de main, antes de crear ningún hilo
+        unsafe { std::env::set_var("MCS_CONFIG_DIR", std::path::Path::new(&dir).join("perfil")) };
+    }
     // si la app se cae, el motivo queda en el registro (logs\)
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

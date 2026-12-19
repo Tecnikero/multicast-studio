@@ -3437,6 +3437,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let _diag = crate::diag::scope(crate::diag::Stage::Interfaz);
         let ctx = ui.ctx().clone();
+        if crate::compositor::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = _frame.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                crate::compositor::MAIN_HWND.store(w.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         {
             let muted = self.mic_muted_warning();
             if self.taskbar_muted != Some(muted) {
