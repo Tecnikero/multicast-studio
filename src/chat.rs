@@ -1,5 +1,6 @@
 //! Chat nativo (sin Casterlabs ni navegador): Kick (Pusher) y Twitch (IRC anónimo) por
-//! websocket. Solo lectura; un hilo ligero por plataforma, con reconexión.
+//! websocket, YouTube por la API interna del chat en directo (la que usa la web, sin clave).
+//! Solo lectura; un hilo ligero por plataforma, con reconexión.
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -18,6 +19,7 @@ const KICK_KEY: &str = "34bf7a0ff419a2a775b9";
 pub enum Platform {
     Kick,
     Twitch,
+    YouTube,
 }
 
 impl Platform {
@@ -25,12 +27,21 @@ impl Platform {
         match self {
             Platform::Kick => "K",
             Platform::Twitch => "T",
+            Platform::YouTube => "Y",
         }
     }
     pub fn color(self) -> [u8; 3] {
         match self {
             Platform::Kick => [83, 252, 24],
             Platform::Twitch => [145, 70, 255],
+            Platform::YouTube => [255, 48, 48],
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Platform::Kick => "Kick",
+            Platform::Twitch => "Twitch",
+            Platform::YouTube => "YouTube",
         }
     }
 }
@@ -155,7 +166,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// Conexiones de chat activas. Al soltarlo, los hilos terminan.
 pub struct Chat {
     pub state: Arc<Mutex<ChatState>>,
-    pub channels: (String, String),
+    pub channels: crate::config::ChatCfg,
     stop: Arc<AtomicBool>,
 }
 
@@ -166,12 +177,11 @@ impl Drop for Chat {
 }
 
 impl Chat {
-    pub fn start(kick: &str, twitch: &str, notify: Notify) -> Self {
+    pub fn start(cfg: &crate::config::ChatCfg, notify: Notify) -> Self {
         let state = Arc::new(Mutex::new(ChatState::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let kick = kick.trim().trim_start_matches('@').to_lowercase();
-        let twitch = twitch.trim().trim_start_matches('#').to_lowercase();
-        for (p, ch) in [(Platform::Kick, kick.clone()), (Platform::Twitch, twitch.clone())] {
+        let cfg = cfg.normalized();
+        for (p, ch) in [(Platform::Kick, cfg.kick.clone()), (Platform::Twitch, cfg.twitch.clone()), (Platform::YouTube, cfg.youtube.clone())] {
             if ch.is_empty() {
                 continue;
             }
@@ -186,6 +196,7 @@ impl Chat {
                         let r = match p {
                             Platform::Kick => run_kick(&ch, &st, &sp, &n),
                             Platform::Twitch => run_twitch(&ch, &st, &sp, &n),
+                            Platform::YouTube => run_youtube(&ch, &st, &sp, &n),
                         };
                         if sp.load(Ordering::Acquire) {
                             break;
@@ -203,7 +214,7 @@ impl Chat {
                 })
                 .expect("hilo de chat");
         }
-        Self { state, channels: (kick, twitch), stop }
+        Self { state, channels: cfg, stop }
     }
 }
 
@@ -471,9 +482,227 @@ fn run_twitch(ch: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) ->
     Ok(())
 }
 
+// ---------------------------------------------------------------- YouTube
+
+const YT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+fn yt_get(a: &ureq::Agent, url: &str) -> Result<String, String> {
+    let mut r = a
+        .get(url)
+        .header("User-Agent", YT_UA)
+        .header("Accept-Language", "es-ES,es;q=0.9")
+        // sin esto, en algunos países sale la página de consentimiento de cookies
+        .header("Cookie", "SOCS=CAI; CONSENT=YES+1")
+        .call()
+        .map_err(|e| format!("YouTube no responde: {e}"))?;
+    r.body_mut().with_config().limit(30 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())
+}
+
+/// Texto entre `key` y la siguiente comilla (valores simples del JSON incrustado en la página).
+fn yt_find<'a>(html: &'a str, key: &str) -> Option<&'a str> {
+    let i = html.find(key)? + key.len();
+    let rest = &html[i..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// ID del vídeo en directo a partir de lo que escribió el usuario: un ID, un enlace del vídeo,
+/// o un canal (@nombre, enlace del canal) cuyo directo actual se busca.
+fn yt_video_id(a: &ureq::Agent, src: &str) -> Result<String, String> {
+    let s = src.trim();
+    let is_id = |x: &str| x.len() == 11 && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if is_id(s) {
+        return Ok(s.to_string());
+    }
+    for pat in ["v=", "youtu.be/", "/live/", "/shorts/"] {
+        if let Some(i) = s.find(pat) {
+            let id: String = s[i + pat.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if is_id(&id) {
+                return Ok(id);
+            }
+        }
+    }
+    let base = if s.starts_with("http") {
+        s.trim_end_matches('/').to_string()
+    } else if s.starts_with("UC") && s.len() == 24 {
+        format!("https://www.youtube.com/channel/{s}")
+    } else {
+        format!("https://www.youtube.com/@{}", s.trim_start_matches('@'))
+    };
+    let html = yt_get(a, &format!("{base}/live"))?;
+    // si el canal está en directo, /live es la página de ese vídeo
+    let canon = yt_find(&html, "<link rel=\"canonical\" href=\"").unwrap_or_default();
+    if let Some(i) = canon.find("v=") {
+        let id = &canon[i + 2..];
+        if is_id(id) && html.contains("\"isLive\":true") {
+            return Ok(id.to_string());
+        }
+    }
+    if canon.is_empty() && !html.contains("\"channelId\"") {
+        return Err("canal de YouTube no encontrado".into());
+    }
+    Err("el canal no está en directo ahora".into())
+}
+
+fn yt_runs(v: &serde_json::Value) -> String {
+    if let Some(t) = v["simpleText"].as_str() {
+        return t.to_string();
+    }
+    let mut out = String::new();
+    for r in v["runs"].as_array().into_iter().flatten() {
+        if let Some(t) = r["text"].as_str() {
+            out.push_str(t);
+        } else if let Some(e) = r.get("emoji") {
+            // emojis propios del canal: su atajo (:nombre:); los normales traen el carácter
+            let id = e["emojiId"].as_str().unwrap_or_default();
+            if id.chars().count() <= 4 {
+                out.push_str(id);
+            } else if let Some(sc) = e["shortcuts"][0].as_str() {
+                out.push_str(sc);
+            }
+        }
+    }
+    out
+}
+
+/// Un elemento del chat de YouTube: mensaje y/o evento (Super Chat, miembro, regalo…).
+fn yt_item(item: &serde_json::Value) -> (Option<ChatMsg>, Option<ChatEvent>) {
+    let (kind, r) = match item.as_object().and_then(|o| o.iter().next()) {
+        Some((k, v)) => (k.as_str(), v),
+        None => return (None, None),
+    };
+    let user = yt_runs(&r["authorName"]);
+    let text = yt_runs(&r["message"]);
+    let member = r["authorBadges"].as_array().is_some_and(|b| b.iter().any(|x| x["liveChatAuthorBadgeRenderer"]["customThumbnail"].is_object()));
+    let owner = r["authorBadges"].as_array().is_some_and(|b| b.iter().any(|x| x["liveChatAuthorBadgeRenderer"]["icon"]["iconType"] == "OWNER"));
+    let moder = r["authorBadges"].as_array().is_some_and(|b| b.iter().any(|x| x["liveChatAuthorBadgeRenderer"]["icon"]["iconType"] == "MODERATOR"));
+    let color = if owner {
+        Some([255, 214, 0])
+    } else if moder {
+        Some([94, 132, 241])
+    } else if member {
+        Some([43, 166, 64])
+    } else {
+        None
+    };
+    let msg = |text: String| (!user.is_empty() && !text.is_empty()).then(|| ChatMsg { platform: Platform::YouTube, user: user.clone(), color, text });
+    match kind {
+        "liveChatTextMessageRenderer" => (msg(text), None),
+        "liveChatPaidMessageRenderer" | "liveChatPaidStickerRenderer" => {
+            let amount = yt_runs(&r["purchaseAmountText"]);
+            let mut e = ChatEvent::new(Platform::YouTube, EventKind::Bits, user.clone(), format!("Super Chat · {amount}"));
+            e.message = text.clone();
+            (msg(text), Some(e))
+        }
+        "liveChatMembershipItemRenderer" => {
+            let head = yt_runs(&r["headerSubtext"]);
+            let head = if head.is_empty() { yt_runs(&r["headerPrimaryText"]) } else { head };
+            let mut e = ChatEvent::new(Platform::YouTube, EventKind::Sub, user.clone(), if head.is_empty() { "se hizo miembro".to_string() } else { head });
+            e.message = text.clone();
+            (msg(text), Some(e))
+        }
+        "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer" => {
+            let h = &r["header"]["liveChatSponsorshipsHeaderRenderer"];
+            let who = yt_runs(&h["authorName"]);
+            (None, Some(ChatEvent::new(Platform::YouTube, EventKind::Gift, who, yt_runs(&h["primaryText"]))))
+        }
+        _ => (None, None),
+    }
+}
+
+fn run_youtube(src: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) -> Result<(), String> {
+    let a = agent();
+    let vid = yt_video_id(&a, src)?;
+    let html = yt_get(&a, &format!("https://www.youtube.com/live_chat?is_popout=1&v={vid}"))?;
+    let mut cont = yt_find(&html, "\"continuation\":\"").ok_or("el chat de este directo no está disponible")?.to_string();
+    let ver = yt_find(&html, "\"clientVersion\":\"").unwrap_or("2.20241201.00.00").to_string();
+    st.lock().set_status(Platform::YouTube, "conectado");
+    n();
+    let mut first = true;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let body = serde_json::json!({"context": {"client": {"clientName": "WEB", "clientVersion": ver, "hl": "es"}}, "continuation": cont});
+        let mut r = a
+            .post("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false")
+            .header("User-Agent", YT_UA)
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| format!("YouTube: {e}"))?;
+        let text = r.body_mut().with_config().limit(30 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| "respuesta no válida".to_string())?;
+        let lc = &v["continuationContents"]["liveChatContinuation"];
+        if lc.is_null() {
+            return Err("el directo terminó".into());
+        }
+        let mut any = false;
+        for act in lc["actions"].as_array().into_iter().flatten() {
+            let (m, e) = yt_item(&act["addChatItemAction"]["item"]);
+            let mut s = st.lock();
+            if let Some(m) = m {
+                s.push(m);
+                any = true;
+            }
+            // la primera tanda es historial: sus eventos ya pasaron
+            if let Some(e) = e
+                && !first
+            {
+                s.push_event(e);
+                any = true;
+            }
+        }
+        first = false;
+        if any {
+            n();
+        }
+        let c = &lc["continuations"][0];
+        let d = ["invalidationContinuationData", "timedContinuationData", "reloadContinuationData"].iter().map(|k| &c[*k]).find(|d| d.is_object()).ok_or("el chat se cerró")?;
+        cont = d["continuation"].as_str().ok_or("el chat se cerró")?.to_string();
+        let wait = d["timeoutMs"].as_u64().unwrap_or(5000).clamp(1000, 10_000);
+        for _ in 0..wait / 100 {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_youtube_items() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"liveChatTextMessageRenderer":{"authorName":{"simpleText":"Pepe"},"message":{"runs":[{"text":"hola "},{"emoji":{"emojiId":"😀"}},{"emoji":{"emojiId":"UCx/abc","shortcuts":[":gato:"]}}]},"authorBadges":[{"liveChatAuthorBadgeRenderer":{"icon":{"iconType":"MODERATOR"}}}]}}"#).unwrap();
+        let (m, e) = yt_item(&v);
+        let m = m.unwrap();
+        assert!(e.is_none());
+        assert_eq!((m.user.as_str(), m.text.as_str(), m.color), ("Pepe", "hola 😀:gato:", Some([94, 132, 241])));
+        let v: serde_json::Value = serde_json::from_str(r#"{"liveChatPaidMessageRenderer":{"authorName":{"simpleText":"Rico"},"purchaseAmountText":{"simpleText":"$5.00"},"message":{"runs":[{"text":"saludos"}]}}}"#).unwrap();
+        let e = yt_item(&v).1.unwrap();
+        assert!(e.kind == EventKind::Bits && e.detail == "Super Chat · $5.00" && e.message == "saludos");
+        assert_eq!(yt_video_id(&agent(), "https://www.youtube.com/watch?v=jfKfPfyJRdk&t=3").unwrap(), "jfKfPfyJRdk");
+        assert_eq!(yt_video_id(&agent(), "youtu.be/jfKfPfyJRdk").unwrap(), "jfKfPfyJRdk");
+    }
+
+    /// Red real: un canal 24/7 (MCS_YT=@canal para otro).
+    #[test]
+    #[ignore]
+    fn youtube_live_chat() {
+        let ch = std::env::var("MCS_YT").unwrap_or("@LofiGirl".into());
+        let chat = Chat::start(&crate::config::ChatCfg { youtube: ch, ..Default::default() }, Arc::new(|| {}));
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(60) && chat.state.lock().msgs.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let st = chat.state.lock();
+        println!("estado: {:?}", st.status);
+        for m in st.msgs.iter().take(5) {
+            println!("{}: {}", m.user, m.text);
+        }
+        assert!(!st.msgs.is_empty(), "sin mensajes en 60 s");
+    }
 
     #[test]
     fn parses_messages() {
@@ -494,7 +723,7 @@ mod tests {
     #[test]
     #[ignore]
     fn kick_live_probe() {
-        let chat = Chat::start(&std::env::var("MCS_KICK").unwrap_or("xqc".into()), "", Arc::new(|| {}));
+        let chat = Chat::start(&crate::config::ChatCfg { kick: std::env::var("MCS_KICK").unwrap_or("xqc".into()), ..Default::default() }, Arc::new(|| {}));
         std::thread::sleep(Duration::from_secs(30));
         let s = chat.state.lock();
         println!("estado {:?}", s.status);

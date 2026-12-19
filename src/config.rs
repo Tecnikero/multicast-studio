@@ -462,6 +462,22 @@ pub struct Hotkey {
 pub struct ChatCfg {
     pub kick: String,
     pub twitch: String,
+    /// Canal (@nombre, enlace del canal) o enlace/ID del directo.
+    pub youtube: String,
+}
+
+impl ChatCfg {
+    /// Canales tal como se conectan (sin @, # ni espacios), para comparar si cambió algo.
+    pub fn normalized(&self) -> Self {
+        Self {
+            kick: self.kick.trim().trim_start_matches('@').to_lowercase(),
+            twitch: self.twitch.trim().trim_start_matches('#').to_lowercase(),
+            youtube: self.youtube.trim().to_string(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.kick.trim().is_empty() && self.twitch.trim().is_empty() && self.youtube.trim().is_empty()
+    }
 }
 
 /// Paneles de la ventana.

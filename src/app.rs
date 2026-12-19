@@ -213,7 +213,6 @@ pub struct App {
     /// Panel que se está arrastrando en modo edición.
     drag_dock: Option<DockId>,
     chat: Option<crate::chat::Chat>,
-    chat_edit: bool,
     /// Tras reiniciarse por un fallo: qué retomar (emisión / grabación) y desde cuándo.
     resume: Option<(Instant, String)>,
     /// Tipos de evento ocultos en el panel Eventos.
@@ -323,7 +322,6 @@ impl App {
             layout_open: false,
             drag_dock: None,
             chat: None,
-            chat_edit: false,
             resume: std::env::var("MCS_RESUME").ok().filter(|v| !v.is_empty()).map(|v| (Instant::now(), v)),
             ev_hidden: Default::default(),
             ev_demo: Vec::new(),
@@ -3140,54 +3138,95 @@ impl App {
 
     /// Conecta o desconecta el chat según los canales configurados.
     fn sync_chat(&mut self, ctx: &egui::Context) {
-        let cfg = self.shared.lock().cfg.chat.clone();
-        let want = (cfg.kick.trim().to_lowercase(), cfg.twitch.trim().to_lowercase());
-        let cur = self.chat.as_ref().map(|c| c.channels.clone());
-        let norm = (want.0.trim_start_matches('@').to_string(), want.1.trim_start_matches('#').to_string());
-        if cur.as_ref() != Some(&norm) {
-            self.chat = (!norm.0.is_empty() || !norm.1.is_empty()).then(|| {
+        let want = self.shared.lock().cfg.chat.normalized();
+        if self.chat.as_ref().map(|c| &c.channels) != Some(&want) {
+            self.chat = (!want.is_empty()).then(|| {
                 let c = ctx.clone();
-                crate::chat::Chat::start(&norm.0, &norm.1, Arc::new(move || c.request_repaint()))
+                crate::chat::Chat::start(&want, Arc::new(move || c.request_repaint()))
             });
         }
     }
 
-    fn chat_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            dock_title(ui, "CHAT");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Canales").on_hover_text("Canales").clicked() {
-                    self.chat_edit = !self.chat_edit;
-                }
+    /// Menú desplegable compacto («Opciones») que no se cierra al escribir dentro.
+    fn options_menu(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+        use egui::containers::menu::{MenuButton, MenuConfig};
+        MenuButton::new(egui::RichText::new(label).size(11.5))
+            .config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+                ui.set_min_width(260.0);
+                add(ui);
             });
-        });
-        let empty = self.chat.is_none();
-        if self.chat_edit || empty {
-            let mut s = self.shared.lock();
-            let before = s.cfg.chat.clone();
-            egui::Grid::new("chat_cfg").num_columns(2).show(ui, |ui| {
-                ui.label("Kick");
-                ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.kick).hint_text("tu canal (como en kick.com/…)").desired_width(f32::INFINITY));
-                ui.end_row();
-                ui.label("Twitch");
-                ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.twitch).hint_text("canal (opcional)").desired_width(f32::INFINITY));
-                ui.end_row();
-            });
-            let changed = before != s.cfg.chat;
-            drop(s);
-            if changed {
-                self.mark_dirty();
-            }
-            ui.label(egui::RichText::new("Se conecta directo a Kick y Twitch: no necesita Casterlabs ni navegador. Solo lectura.").color(MUTED).size(11.0));
-            ui.separator();
-        }
+    }
+
+    /// Cuadritos K/T/Y con el estado de cada conexión (pasando el ratón se ve el detalle).
+    fn chat_status_badges(&self, ui: &mut egui::Ui) {
         let Some(chat) = &self.chat else { return };
         let st = chat.state.lock();
         for (p, s) in &st.status {
-            if !s.starts_with("conectado") {
-                ui.label(egui::RichText::new(format!("{}: {s}", p.tag())).color(MUTED).size(11.0));
-            }
+            let ok = s.starts_with("conectado") && !s.starts_with("conectando");
+            let [r, g, b] = p.color();
+            let col = if ok { Color32::from_rgb(r, g, b) } else { Color32::from_gray(70) };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(2), col);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, p.tag(), egui::FontId::proportional(10.0), if ok { Color32::BLACK } else { Color32::from_gray(160) });
+            resp.on_hover_text(format!("{}: {s}", p.name()));
         }
+    }
+
+    fn chat_panel(&mut self, ui: &mut egui::Ui) {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            dock_title(ui, "CHAT");
+            ui.spacing_mut().item_spacing.x = 3.0;
+            self.chat_status_badges(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let shared = self.shared.clone();
+                let mut changed = false;
+                Self::options_menu(ui, "Opciones", |ui| {
+                    ui.label(egui::RichText::new("CANALES").size(11.0).color(MUTED));
+                    let mut s = shared.lock();
+                    let before = s.cfg.chat.clone();
+                    egui::Grid::new("chat_cfg").num_columns(2).show(ui, |ui| {
+                        ui.label("Kick");
+                        ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.kick).hint_text("tu canal (kick.com/…)").desired_width(200.0));
+                        ui.end_row();
+                        ui.label("Twitch");
+                        ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.twitch).hint_text("canal").desired_width(200.0));
+                        ui.end_row();
+                        ui.label("YouTube");
+                        ui.add(egui::TextEdit::singleline(&mut s.cfg.chat.youtube).hint_text("@canal o enlace del directo").desired_width(200.0));
+                        ui.end_row();
+                        ui.label("TikTok");
+                        ui.label(egui::RichText::new("próximamente").color(MUTED));
+                        ui.end_row();
+                    });
+                    changed = before != s.cfg.chat;
+                    drop(s);
+                    ui.label(egui::RichText::new("Solo lectura. Con YouTube basta el @canal: se conecta solo cuando empieza el directo.").color(MUTED).size(11.0));
+                    ui.separator();
+                    if ui.button("Vaciar el chat").clicked() {
+                        clear = true;
+                        ui.close();
+                    }
+                });
+                if changed {
+                    self.mark_dirty();
+                }
+            });
+        });
+        if clear && let Some(c) = &self.chat {
+            c.state.lock().msgs.clear();
+        }
+        if self.chat.is_none() {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Sin canales").size(13.0).color(Color32::from_gray(80)));
+                ui.label(egui::RichText::new("Pon tu canal de Kick, Twitch o YouTube en Opciones.").color(MUTED).size(11.5));
+            });
+            return;
+        }
+        let Some(chat) = &self.chat else { return };
+        let st = chat.state.lock();
         egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             for m in &st.msgs {
@@ -3208,52 +3247,61 @@ impl App {
     /// Panel de eventos (follows, subs, regalos, raids, bits…), aparte del chat, en tarjetas.
     fn events_panel(&mut self, ui: &mut egui::Ui) {
         use crate::chat::{ChatEvent, EventKind, Platform as CP};
+        let (mut demo, mut clear) = (false, false);
+        let mut hidden = std::mem::take(&mut self.ev_hidden);
         ui.horizontal(|ui| {
             dock_title(ui, "EVENTOS");
+            if !hidden.is_empty() {
+                ui.label(egui::RichText::new(format!("{} ocultos", hidden.len())).size(11.0).color(MUTED));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Vaciar").on_hover_text("Vaciar la lista").clicked() {
-                    self.ev_demo.clear();
-                    if let Some(c) = &self.chat {
-                        c.state.lock().events.clear();
+                Self::options_menu(ui, "Opciones", |ui| {
+                    ui.label(egui::RichText::new("MOSTRAR").size(11.0).color(MUTED));
+                    for k in EventKind::ALL {
+                        let mut on = !hidden.contains(&k);
+                        let [r, g, b] = k.color();
+                        if ui.checkbox(&mut on, egui::RichText::new(k.label()).color(Color32::from_rgb(r, g, b))).changed() {
+                            if on {
+                                hidden.remove(&k);
+                            } else {
+                                hidden.insert(k);
+                            }
+                        }
                     }
-                }
-                if ui.small_button("Probar").on_hover_text("Añade eventos de ejemplo para ver cómo se ven").clicked() {
-                    let mk = |p, k, u: &str, d: &str, m: &str| {
-                        let mut e = ChatEvent::new(p, k, u, d);
-                        e.message = m.into();
-                        e
-                    };
-                    self.ev_demo.extend([
-                        mk(CP::Kick, EventKind::Follow, "PepeGamer", "te sigue", ""),
-                        mk(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses", "¡seis meses ya! "),
-                        mk(CP::Kick, EventKind::Gift, "ElRico", "regaló 5 suscripciones", ""),
-                        mk(CP::Twitch, EventKind::Raid, "StreamerAmigo", "te raidea con 48 espectadores", ""),
-                        mk(CP::Twitch, EventKind::Bits, "Leo", "envió 500 bits", "toma pa'l café"),
-                        mk(CP::Kick, EventKind::Reward, "Sofi", "canjeó «Elige la música»", "pon algo de reggaetón"),
-                    ]);
-                }
+                    ui.separator();
+                    if ui.button("Probar con eventos de ejemplo").clicked() {
+                        demo = true;
+                        ui.close();
+                    }
+                    if ui.button("Vaciar la lista").clicked() {
+                        clear = true;
+                        ui.close();
+                    }
+                });
             });
         });
-        // filtros por tipo
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for k in EventKind::ALL {
-                let on = !self.ev_hidden.contains(&k);
-                let [r, g, b] = k.color();
-                let col = if on { Color32::from_rgb(r, g, b) } else { Color32::from_gray(90) };
-                let btn = egui::Button::new(egui::RichText::new(k.icon()).color(col).size(13.0))
-                    .fill(if on { Color32::from_rgba_unmultiplied(r, g, b, 28) } else { Color32::TRANSPARENT })
-                    .corner_radius(CornerRadius::same(2))
-                    .min_size(Vec2::new(24.0, 20.0));
-                if ui.add(btn).on_hover_text(format!("{} ({})", k.label(), if on { "visibles: clic para ocultar" } else { "ocultos: clic para mostrar" })).clicked() {
-                    if on {
-                        self.ev_hidden.insert(k);
-                    } else {
-                        self.ev_hidden.remove(&k);
-                    }
-                }
+        self.ev_hidden = hidden;
+        if clear {
+            self.ev_demo.clear();
+            if let Some(c) = &self.chat {
+                c.state.lock().events.clear();
             }
-        });
+        }
+        if demo {
+            let mk = |p, k, u: &str, d: &str, m: &str| {
+                let mut e = ChatEvent::new(p, k, u, d);
+                e.message = m.into();
+                e
+            };
+            self.ev_demo.extend([
+                mk(CP::Kick, EventKind::Follow, "PepeGamer", "te sigue", ""),
+                mk(CP::Kick, EventKind::Sub, "LunaMC", "se suscribió · 6 meses", "¡seis meses ya! "),
+                mk(CP::YouTube, EventKind::Bits, "ElRico", "Super Chat · $5.00", "saludos desde Chile"),
+                mk(CP::Twitch, EventKind::Raid, "StreamerAmigo", "te raidea con 48 espectadores", ""),
+                mk(CP::YouTube, EventKind::Sub, "Leo", "se hizo miembro", ""),
+                mk(CP::Kick, EventKind::Reward, "Sofi", "canjeó «Elige la música»", "pon algo de reggaetón"),
+            ]);
+        }
         ui.add_space(4.0);
         let mut list: Vec<ChatEvent> = self.chat.as_ref().map(|c| c.state.lock().events.iter().cloned().collect()).unwrap_or_default();
         list.extend(self.ev_demo.iter().cloned());
@@ -3263,9 +3311,9 @@ impl App {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| {
                 ui.label(egui::RichText::new("Sin eventos").size(13.0).color(Color32::from_gray(80)));
-                ui.label(egui::RichText::new("Aquí aparecerán seguidores, suscripciones, regalos, raids y bits de Kick y Twitch.").color(MUTED).size(11.5));
+                ui.label(egui::RichText::new("Aquí aparecerán seguidores, suscripciones, regalos, raids, bits y Super Chats de Kick, Twitch y YouTube.").color(MUTED).size(11.5));
                 if self.chat.is_none() {
-                    ui.label(egui::RichText::new("Pon tu canal en el panel Chat () para recibirlos.").color(MUTED).size(11.5));
+                    ui.label(egui::RichText::new("Pon tus canales en Chat → Opciones para recibirlos.").color(MUTED).size(11.5));
                 }
             });
             return;

@@ -39,6 +39,27 @@ impl SelfTest {
         if self.obs {
             return self.tick_obs(app, ctx);
         }
+        if std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("shot") {
+            // captura de la ventana a los N s (MCS_SHOT_SECS) en MCS_SELFTEST_DIR/ventana.png
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            let secs: f32 = std::env::var("MCS_SHOT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15.0);
+            let t = self.start.elapsed().as_secs_f32();
+            if self.step == 0 && t > secs {
+                let path = self.dir.join("ventana.png");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
+                    let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(w, h, raw) {
+                        let _ = buf.save(&path);
+                    }
+                })));
+                self.step = 1;
+            } else if self.step == 1 && t > secs + 2.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return true;
+            }
+            return false;
+        }
         if std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("bench") {
             return self.tick_bench(app, ctx);
         }
