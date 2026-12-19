@@ -362,14 +362,18 @@ impl OutputManager {
                 let mut next = 1u64; // índice del próximo fotograma a escribir
                 use crate::diag::{self, Stage};
                 while let Ok((t, f)) = rx.recv() {
-                    let idx = (t.saturating_duration_since(first_t).as_secs_f64() / period).round() as u64;
-                    if idx < next {
+                    // posición real del fotograma (en fotogramas desde el inicio) frente al
+                    // próximo hueco. Con margen de ±1 fotograma: el temblor normal del
+                    // compositor (uno llega un poco tarde y el siguiente un poco antes) ya no
+                    // provoca pares de repetido + omitido, que se ven como tirones.
+                    let lead = t.saturating_duration_since(first_t).as_secs_f64() / period - next as f64;
+                    if lead < -1.0 {
                         sync.video_skip.fetch_add(1, Ordering::Relaxed);
                         diag::event(Stage::FfVideoOmitidos, 1, 0);
-                        continue; // llegó otro para el mismo hueco
+                        continue; // va más de un fotograma adelantado
                     }
-                    // hueco (el compositor se atrasó): repetir el último fotograma
-                    let gap = (idx - next).min(600);
+                    // atraso real (más de 1,5 fotogramas): repetir el último para recuperar
+                    let gap = if lead >= 1.5 { ((lead - 0.5).floor() as u64).min(600) } else { 0 };
                     for _ in 0..gap {
                         let tw = diag::now();
                         if stdin.write_all(&last).is_err() {
@@ -385,7 +389,7 @@ impl OutputManager {
                     }
                     diag::since_bytes(Stage::FfVideo, tw, f.len());
                     last = f;
-                    next = idx + 1;
+                    next += gap + 1;
                 }
             });
         }
