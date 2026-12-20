@@ -73,6 +73,17 @@ pub struct Inner {
     pub last: Option<(String, bool, Instant)>,
     /// canal → id de usuario del emisor
     ids: HashMap<String, String>,
+    /// Datos de emisión traídos de la cuenta, para que la app cree/actualice el destino.
+    pub pending: Vec<StreamInfo>,
+}
+
+/// Servidor, clave y canal de la cuenta conectada.
+#[derive(Clone, Debug)]
+pub struct StreamInfo {
+    pub platform: Platform,
+    pub server: String,
+    pub key: String,
+    pub channel: String,
 }
 
 impl Inner {
@@ -190,6 +201,7 @@ impl Auth {
                 Ok(t) => {
                     me.0.lock().s.twitch = Some(t);
                     me.save();
+                    me.fetch_stream(Platform::Twitch, &ChatApps { twitch_client_id: client_id.clone(), ..Default::default() });
                     me.set_login(Platform::Twitch, Login::Idle, &n);
                 }
                 Err(e) => me.set_login(Platform::Twitch, Login::Error(e), &n),
@@ -201,7 +213,7 @@ impl Auth {
         if cid.is_empty() {
             return Err("falta el ID de cliente de Twitch (Opciones → Apps de desarrollador)".into());
         }
-        let scopes = "user:write:chat";
+        let scopes = "user:write:chat channel:read:stream_key";
         let (_, v) = post_form("https://id.twitch.tv/oauth2/device", &form(&[("client_id", cid), ("scopes", scopes)]))?;
         let dev = v["device_code"].as_str().ok_or(format!("Twitch: {}", v["message"].as_str().unwrap_or("no dio código")))?.to_string();
         let uri = v["verification_uri"].as_str().unwrap_or("https://www.twitch.tv/activate").to_string();
@@ -302,6 +314,7 @@ impl Auth {
             Ok(t) => {
                 me.0.lock().s.kick = Some(t);
                 me.save();
+                me.fetch_stream(Platform::Kick, &ChatApps { kick_client_id: client_id.clone(), kick_secret: secret.clone(), ..Default::default() });
                 me.set_login(Platform::Kick, Login::Idle, &n);
             }
             Err(e) => me.set_login(Platform::Kick, Login::Error(e), &n),
@@ -330,7 +343,7 @@ impl Auth {
             "https://id.kick.com/oauth/authorize?client_id={}&response_type=code&redirect_uri={}&state={state}&scope={}&code_challenge={challenge}&code_challenge_method=S256",
             enc(cid),
             enc(KICK_REDIRECT),
-            enc("user:read chat:write")
+            enc("user:read chat:write channel:read streamkey:read")
         );
         crate::app::open_url(&url);
         self.set_login(Platform::Kick, Login::Waiting("Autoriza en el navegador".into(), None), n);
@@ -440,6 +453,57 @@ impl Auth {
                 return Err("Kick no publicó el mensaje".into());
             }
             return Ok(());
+        }
+        Err("Kick rechazó la sesión".into())
+    }
+
+    // ------------------------------------------------------------ datos de emisión
+
+    /// Trae servidor y clave de emisión de la cuenta y los deja en `pending` (o el error en `last`).
+    pub fn fetch_stream(&self, p: Platform, apps: &ChatApps) {
+        let r = match p {
+            Platform::Twitch => self.twitch_stream(&apps.twitch_client_id),
+            Platform::Kick => self.kick_stream(apps),
+            _ => return,
+        };
+        let mut g = self.0.lock();
+        match r {
+            Ok(i) => g.pending.push(i),
+            Err(e) => g.last = Some((format!("{}: no se pudo traer la clave de emisión ({e})", p.name()), false, Instant::now())),
+        }
+    }
+
+    fn twitch_stream(&self, cid: &str) -> Result<StreamInfo, String> {
+        for attempt in 0..2 {
+            let Some(t) = self.0.lock().s.twitch.clone() else { return Err("sin sesión".into()) };
+            let (st, v) = twitch_get(cid, &t.access, &format!("https://api.twitch.tv/helix/streams/key?broadcaster_id={}", t.user_id))?;
+            if st == 401 && attempt == 0 {
+                self.twitch_refresh(cid)?;
+                continue;
+            }
+            let key = v["data"][0]["stream_key"].as_str().ok_or_else(|| v["message"].as_str().unwrap_or("vuelve a iniciar sesión para dar permiso").to_string())?;
+            return Ok(StreamInfo { platform: Platform::Twitch, server: crate::config::Platform::Twitch.default_server().into(), key: key.into(), channel: t.login });
+        }
+        Err("Twitch rechazó la sesión".into())
+    }
+
+    fn kick_stream(&self, apps: &ChatApps) -> Result<StreamInfo, String> {
+        for attempt in 0..2 {
+            let Some(t) = self.0.lock().s.kick.clone() else { return Err("sin sesión".into()) };
+            let mut r = agent().get("https://api.kick.com/public/v1/channels").header("Authorization", &format!("Bearer {}", t.access)).call().map_err(|e| e.to_string())?;
+            let st = r.status().as_u16();
+            let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
+            if st == 401 && attempt == 0 {
+                self.kick_refresh(apps)?;
+                continue;
+            }
+            let c = &v["data"][0];
+            let key = c["stream"]["key"].as_str().filter(|k| !k.is_empty()).ok_or("Kick no dio la clave: activa «Leer clave de retransmisión» en tu app de Kick y vuelve a iniciar sesión")?;
+            let mut server = c["stream"]["url"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
+            if !server.is_empty() && !server.ends_with("/app") {
+                server.push_str("/app");
+            }
+            return Ok(StreamInfo { platform: Platform::Kick, server, key: key.into(), channel: c["slug"].as_str().unwrap_or(&t.login).to_string() });
         }
         Err("Kick rechazó la sesión".into())
     }

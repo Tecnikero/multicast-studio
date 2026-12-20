@@ -203,6 +203,7 @@ pub struct App {
     chat_input: String,
     /// None = todas las plataformas con sesión
     chat_target: Option<crate::chat::Platform>,
+    accounts_open: bool,
     pub mixer: Arc<Mixer>,
     meters: HashMap<u64, [f32; 2]>,
     master_meter: [f32; 2],
@@ -318,6 +319,7 @@ impl App {
             chat_auth: crate::chatauth::Auth::load(),
             chat_input: String::new(),
             chat_target: None,
+            accounts_open: false,
             mixer,
             meters: HashMap::new(),
             master_meter: [0.0; 2],
@@ -1019,33 +1021,63 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Acerca de").on_hover_text("Versión, notas, actualizaciones y exportar diagnóstico").clicked() {
-                    self.open_about();
+                #[derive(PartialEq)]
+                enum Pick {
+                    None,
+                    Accounts,
+                    Dest,
+                    Settings,
+                    Hotkeys,
+                    Layout,
+                    Import,
+                    About,
+                }
+                let mut pick = Pick::None;
+                {
+                    use egui::containers::menu::{MenuButton, MenuConfig};
+                    MenuButton::new("Ajustes").config(MenuConfig::new()).ui(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        let mut item = |ui: &mut egui::Ui, label: &str, hint: &str, p: Pick| {
+                            if ui.button(label).on_hover_text(hint).clicked() {
+                                pick = p;
+                                ui.close();
+                            }
+                        };
+                        item(ui, "Cuentas", "Inicia sesión en Twitch y Kick: emisión y chat sin copiar claves", Pick::Accounts);
+                        item(ui, "Destinos", "A dónde se emite: plataformas, servidores y claves", Pick::Dest);
+                        item(ui, "General", "Vídeo, audio, codificador, grabación y avanzado", Pick::Settings);
+                        item(ui, "Atajos", "Atajos de teclado globales: funcionan aunque estés en el juego", Pick::Hotkeys);
+                        item(ui, "Distribución", "Activa la edición: arrastra los paneles a donde quieras", Pick::Layout);
+                        item(ui, "Importar de OBS", "Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio", Pick::Import);
+                        ui.separator();
+                        item(ui, "Acerca de", "Versión, notas, actualizaciones y exportar diagnóstico", Pick::About);
+                    });
                 }
                 let upd = self.upd.lock().clone();
                 if !self.upd_hidden
                     && let UpdState::Available(m) | UpdState::Ready(m, _) = &upd
                     && ui.button(egui::RichText::new(format!("{}", m.version)).color(OK)).on_hover_text("Hay una versión nueva").clicked()
                 {
-                    self.open_about();
+                    pick = Pick::About;
                 }
-                if ui.button("Ajustes").clicked() {
-                    let s = self.shared.lock().cfg.settings.clone();
-                    self.dialog = Some(Dialog::Settings(Box::new(s)));
-                }
-                if ui.button("Atajos").on_hover_text("Atajos de teclado globales: funcionan aunque estés en el juego").clicked() {
-                    self.hk_open = !self.hk_open;
-                    self.hk_capture = None;
-                }
-                if ui.button("Distribución").on_hover_text("Activa la edición: arrastra los paneles a donde quieras").clicked() {
-                    self.layout_open = !self.layout_open;
-                }
-                if ui.button("Destinos").clicked() {
-                    let d = self.shared.lock().cfg.destinations.clone();
-                    self.dialog = Some(Dialog::Destinations(d));
-                }
-                if ui.button("Importar de OBS").on_hover_text("Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio").clicked() {
-                    self.open_import();
+                match pick {
+                    Pick::None => {}
+                    Pick::Accounts => self.accounts_open = true,
+                    Pick::Dest => {
+                        let d = self.shared.lock().cfg.destinations.clone();
+                        self.dialog = Some(Dialog::Destinations(d));
+                    }
+                    Pick::Settings => {
+                        let s = self.shared.lock().cfg.settings.clone();
+                        self.dialog = Some(Dialog::Settings(Box::new(s)));
+                    }
+                    Pick::Hotkeys => {
+                        self.hk_open = !self.hk_open;
+                        self.hk_capture = None;
+                    }
+                    Pick::Layout => self.layout_open = !self.layout_open,
+                    Pick::Import => self.open_import(),
+                    Pick::About => self.open_about(),
                 }
             });
         });
@@ -3175,6 +3207,156 @@ impl App {
         }
     }
 
+    /// Ventana «Cuentas»: inicio de sesión en Twitch y Kick (escribir en el chat y traer la clave
+    /// de emisión sola).
+    fn accounts_window(&mut self, ctx: &egui::Context) {
+        if !self.accounts_open {
+            return;
+        }
+        use crate::chat::Platform as CP;
+        let mut open = true;
+        let shared = self.shared.clone();
+        let auth = self.chat_auth.clone();
+        let notify: crate::chat::Notify = {
+            let c = ctx.clone();
+            Arc::new(move || c.request_repaint())
+        };
+        let mut changed = false;
+        egui::Window::new("Cuentas").open(&mut open).collapsible(false).resizable(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Al iniciar sesión, MultiCast trae tu servidor y clave de emisión y crea el destino solo. También te deja escribir en el chat.").color(MUTED).size(11.5));
+            ui.add_space(6.0);
+                    ui.label(egui::RichText::new("CUENTAS").size(11.0).color(MUTED));
+            let apps = shared.lock().cfg.chat_apps.clone();
+            for p in [CP::Twitch, CP::Kick] {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(p.name()).strong());
+                    let login = auth.0.lock().clone_login(p);
+                    if let Some(name) = auth.logged(p) {
+                        ui.label(egui::RichText::new(format!("como {name}")).color(Color32::from_rgb(120, 200, 120)));
+                        if ui.small_button("Cerrar sesión").clicked() {
+                            auth.logout(p);
+                        }
+                    } else if let crate::chatauth::Login::Waiting(t, code) = &login {
+                        ui.label(egui::RichText::new(t).color(MUTED));
+                        if ui.small_button("Cancelar").clicked() {
+                            auth.0.lock().set(p, crate::chatauth::Login::Idle);
+                        }
+                        if let Some((uri, code)) = code {
+                            ui.end_row();
+                            if ui.link(egui::RichText::new(format!("Código: {code}")).strong().size(14.0)).on_hover_text(uri.as_str()).clicked() {
+                                open_url(uri);
+                            }
+                        }
+                    } else {
+                        if ui.button("Iniciar sesión").clicked() {
+                            let n = notify.clone();
+                            let apps = crate::chatauth::effective(&apps);
+                            match p {
+                                CP::Twitch => auth.login_twitch(apps.twitch_client_id, n),
+                                _ => auth.login_kick(apps.kick_client_id, apps.kick_secret, n),
+                            }
+                        }
+                        if let crate::chatauth::Login::Error(e) = &login {
+                            ui.label(egui::RichText::new(e).color(Color32::from_rgb(230, 110, 110)).size(11.0));
+                        }
+                    }
+                });
+            }
+            let built = crate::chatauth::builtin();
+            let has_builtin = !built.twitch_client_id.is_empty() && !built.kick_client_id.is_empty();
+            egui::CollapsingHeader::new(if has_builtin { "Apps propias (opcional)" } else { "Apps de desarrollador" }).show(ui, |ui| {
+                let mut s = shared.lock();
+                let before = s.cfg.chat_apps.clone();
+                egui::Grid::new("chat_apps").num_columns(2).show(ui, |ui| {
+                    ui.label("Twitch: ID de cliente");
+                    ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.twitch_client_id).desired_width(180.0));
+                    ui.end_row();
+                    ui.label("Kick: ID de cliente");
+                    ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_client_id).desired_width(180.0));
+                    ui.end_row();
+                    ui.label("Kick: secreto");
+                    ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_secret).password(true).desired_width(180.0));
+                    ui.end_row();
+                });
+                changed |= before != s.cfg.chat_apps;
+                drop(s);
+                ui.label(egui::RichText::new(format!("Twitch: app de tipo «Público». Kick: dirección de vuelta {}", crate::chatauth::KICK_REDIRECT)).color(MUTED).size(10.5));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let apps = crate::chatauth::effective(&shared.lock().cfg.chat_apps);
+                for p in [CP::Twitch, CP::Kick] {
+                    if auth.logged(p).is_some() && ui.button(format!("Traer clave de {}", p.name())).on_hover_text("Vuelve a leer el servidor y la clave de emisión de la cuenta").clicked() {
+                        let (a, apps, n) = (auth.clone(), apps.clone(), notify.clone());
+                        std::thread::spawn(move || {
+                            a.fetch_stream(p, &apps);
+                            n();
+                        });
+                    }
+                }
+            });
+            if let Some((msg, ok, t)) = auth.0.lock().last.clone()
+                && t.elapsed() < std::time::Duration::from_secs(15)
+            {
+                ui.label(egui::RichText::new(msg).size(11.0).color(if ok { MUTED } else { Color32::from_rgb(230, 110, 110) }));
+            }
+            ui.label(egui::RichText::new("YouTube y TikTok: todavía con clave manual en Destinos.").color(MUTED).size(10.5));
+        });
+        if changed {
+            self.mark_dirty();
+        }
+        self.accounts_open = open;
+    }
+
+    /// Aplica los datos de emisión traídos de las cuentas: crea o actualiza el destino y el canal del chat.
+    fn apply_account_streams(&mut self) {
+        let pending = std::mem::take(&mut self.chat_auth.0.lock().pending);
+        if pending.is_empty() {
+            return;
+        }
+        let mut msgs = Vec::new();
+        {
+            let mut s = self.shared.lock();
+            for i in pending {
+                let plat = match i.platform {
+                    crate::chat::Platform::Twitch => crate::config::Platform::Twitch,
+                    _ => crate::config::Platform::Kick,
+                };
+                match s.cfg.destinations.iter_mut().find(|d| d.platform == plat) {
+                    Some(d) => {
+                        if !i.server.is_empty() {
+                            d.server = i.server.clone();
+                        }
+                        d.key = i.key.clone();
+                        d.key_unreadable = false;
+                        msgs.push(format!("{}: clave de emisión actualizada desde tu cuenta", plat.name()));
+                    }
+                    None => {
+                        let mut d = crate::config::Destination::new(plat);
+                        if !i.server.is_empty() {
+                            d.server = i.server.clone();
+                        }
+                        d.key = i.key.clone();
+                        d.enabled = true;
+                        s.cfg.destinations.push(d);
+                        msgs.push(format!("{}: destino creado desde tu cuenta", plat.name()));
+                    }
+                }
+                let ch = match plat {
+                    crate::config::Platform::Twitch => &mut s.cfg.chat.twitch,
+                    _ => &mut s.cfg.chat.kick,
+                };
+                if ch.trim().is_empty() {
+                    *ch = i.channel.clone();
+                }
+            }
+        }
+        self.mark_dirty();
+        let txt = msgs.join(" · ");
+        crate::output::log_to_file(&format!("[CUENTAS] {txt}"));
+        self.chat_auth.0.lock().last = Some((txt, true, std::time::Instant::now()));
+    }
+
     fn chat_panel(&mut self, ui: &mut egui::Ui) {
         let mut clear = false;
         ui.horizontal(|ui| {
@@ -3185,11 +3367,8 @@ impl App {
                 use crate::chat::Platform as CP;
                 let shared = self.shared.clone();
                 let auth = self.chat_auth.clone();
-                let notify: crate::chat::Notify = {
-                    let c = ui.ctx().clone();
-                    Arc::new(move || c.request_repaint())
-                };
                 let mut changed = false;
+                let mut open_acc = false;
                 Self::options_menu(ui, "Opciones", |ui| {
                     ui.label(egui::RichText::new("CANALES").size(11.0).color(MUTED));
                     let mut s = shared.lock();
@@ -3212,62 +3391,15 @@ impl App {
                     drop(s);
                     ui.label(egui::RichText::new("Con YouTube y TikTok basta el @canal: se conecta solo cuando empieza el directo.").color(MUTED).size(11.0));
                     ui.separator();
-                    ui.label(egui::RichText::new("CUENTAS PARA ESCRIBIR").size(11.0).color(MUTED));
-                    let apps = shared.lock().cfg.chat_apps.clone();
-                    for p in [CP::Twitch, CP::Kick] {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(p.name()).strong());
-                            let login = auth.0.lock().clone_login(p);
-                            if let Some(name) = auth.logged(p) {
-                                ui.label(egui::RichText::new(format!("como {name}")).color(Color32::from_rgb(120, 200, 120)));
-                                if ui.small_button("Cerrar sesión").clicked() {
-                                    auth.logout(p);
-                                }
-                            } else if let crate::chatauth::Login::Waiting(t, code) = &login {
-                                ui.label(egui::RichText::new(t).color(MUTED));
-                                if ui.small_button("Cancelar").clicked() {
-                                    auth.0.lock().set(p, crate::chatauth::Login::Idle);
-                                }
-                                if let Some((uri, code)) = code {
-                                    ui.end_row();
-                                    if ui.link(egui::RichText::new(format!("Código: {code}")).strong().size(14.0)).on_hover_text(uri.as_str()).clicked() {
-                                        open_url(uri);
-                                    }
-                                }
-                            } else {
-                                if ui.button("Iniciar sesión").clicked() {
-                                    let n = notify.clone();
-                                    let apps = crate::chatauth::effective(&apps);
-                                    match p {
-                                        CP::Twitch => auth.login_twitch(apps.twitch_client_id, n),
-                                        _ => auth.login_kick(apps.kick_client_id, apps.kick_secret, n),
-                                    }
-                                }
-                                if let crate::chatauth::Login::Error(e) = &login {
-                                    ui.label(egui::RichText::new(e).color(Color32::from_rgb(230, 110, 110)).size(11.0));
-                                }
-                            }
-                        });
-                    }
-                    let built = crate::chatauth::builtin();
-                    let has_builtin = !built.twitch_client_id.is_empty() && !built.kick_client_id.is_empty();
-                    egui::CollapsingHeader::new(if has_builtin { "Apps propias (opcional)" } else { "Apps de desarrollador" }).show(ui, |ui| {
-                        let mut s = shared.lock();
-                        let before = s.cfg.chat_apps.clone();
-                        egui::Grid::new("chat_apps").num_columns(2).show(ui, |ui| {
-                            ui.label("Twitch: ID de cliente");
-                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.twitch_client_id).desired_width(180.0));
-                            ui.end_row();
-                            ui.label("Kick: ID de cliente");
-                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_client_id).desired_width(180.0));
-                            ui.end_row();
-                            ui.label("Kick: secreto");
-                            ui.add(egui::TextEdit::singleline(&mut s.cfg.chat_apps.kick_secret).password(true).desired_width(180.0));
-                            ui.end_row();
-                        });
-                        changed |= before != s.cfg.chat_apps;
-                        drop(s);
-                        ui.label(egui::RichText::new(format!("Twitch: app de tipo «Público». Kick: dirección de vuelta {}", crate::chatauth::KICK_REDIRECT)).color(MUTED).size(10.5));
+                    ui.horizontal(|ui| {
+                        for p in [CP::Twitch, CP::Kick] {
+                            let on = auth.logged(p).is_some();
+                            platform_badge(ui, p, on).on_hover_text(if on { "sesión iniciada: puedes escribir" } else { "sin sesión" });
+                        }
+                        if ui.button("Cuentas…").on_hover_text("Inicia sesión en Twitch y Kick para escribir en el chat y configurar la emisión sola").clicked() {
+                            open_acc = true;
+                            ui.close();
+                        }
                     });
                     ui.separator();
                     if ui.button("Vaciar el chat").clicked() {
@@ -3277,6 +3409,9 @@ impl App {
                 });
                 if changed {
                     self.mark_dirty();
+                }
+                if open_acc {
+                    self.accounts_open = true;
                 }
             });
         });
@@ -3696,6 +3831,8 @@ impl eframe::App for App {
         self.docks.retain(&dock_urls);
         self.prepare_stinger();
         self.sync_chat(&ctx);
+        self.apply_account_streams();
+        self.accounts_window(&ctx);
         self.run_hotkeys();
 
         // atajos Ctrl+1..9
