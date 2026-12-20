@@ -1,3 +1,13 @@
+# MultiCast Studio 0.2.0-beta.5 (beta cerrada)
+
+## Nuevo
+- **Escribir en el chat** de Kick y Twitch desde la app: barra abajo del chat con un desplegable
+  para elegir a dónde enviar (o a todas). Inicia sesión en Chat → Opciones.
+- **Chat de YouTube**: mensajes, Super Chats, miembros y regalos. Basta con el @canal: se conecta
+  solo cuando empiezas el directo.
+- **Chat de TikTok LIVE** (solo lectura): mensajes, regalos, seguidores y suscripciones.
+- Paneles Chat y Eventos más compactos: las opciones están en un menú «Opciones».
+
 # MultiCast Studio 0.2.0-beta.4 (beta cerrada)
 
 ## Nuevo
