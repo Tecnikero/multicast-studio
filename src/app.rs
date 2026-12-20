@@ -4088,7 +4088,14 @@ fn platform_badge(ui: &mut egui::Ui, p: crate::chat::Platform, on: bool) -> egui
 
 pub(crate) fn open_url(url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        // ShellExecute abre el navegador predeterminado; `explorer <url>` falla con direcciones
+        // largas o con ciertos caracteres y abre Documentos
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+        unsafe {
+            ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+        }
     }
 }
 
