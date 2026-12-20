@@ -142,6 +142,21 @@ struct Hub {
 /// Veces que una ventana pasó a la captura de Windows (pruebas).
 pub(crate) static WGC_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Monitores donde DXGI no funciona en este equipo: se capturan con WGC.
+static DXGI_BROKEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<isize>>> = std::sync::LazyLock::new(Default::default);
+
+fn dxgi_broken(hmon: HMONITOR) -> bool {
+    DXGI_BROKEN.lock().contains(&(hmon.0 as isize))
+}
+
+fn monitor_rect(hmon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+    }
+    mi.rcMonitor
+}
+
 static HUBS: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, Arc<Hub>>>> = std::sync::LazyLock::new(Default::default);
 
 fn subscribe(hmon: HMONITOR, sub: Arc<Sub>, fps: u32) {
@@ -189,12 +204,18 @@ fn track_monitor(index: usize, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
             }
         }
     };
-    let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false), good: parking_lot::Mutex::new(Instant::now()) });
-    subscribe(hmon, sub.clone(), fps);
     while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(100));
+        if dxgi_broken(hmon) {
+            crate::wgccap::run_monitor(hmon.0 as isize, monitor_rect(hmon), fps, feed, stop);
+            continue;
+        }
+        let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Full), stop: AtomicBool::new(false), good: parking_lot::Mutex::new(Instant::now()) });
+        subscribe(hmon, sub.clone(), fps);
+        while !stop.load(Ordering::Acquire) && !dxgi_broken(hmon) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sub.stop.store(true, Ordering::Release);
     }
-    sub.stop.store(true, Ordering::Release);
 }
 
 /// Sigue la ventana: su posición (cada ~16 ms), si se minimiza, si cambia de monitor o si se
@@ -208,11 +229,15 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
         };
         let hwnd = HWND(w.as_raw_hwnd());
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if dxgi_broken(hmon) {
+            crate::wgccap::run_window(hwnd, fps, feed, stop, false);
+            continue;
+        }
         let sub = Arc::new(Sub { feed: feed.clone(), crop: parking_lot::Mutex::new(Crop::Hidden), stop: AtomicBool::new(false), good: parking_lot::Mutex::new(Instant::now()) });
         subscribe(hmon, sub.clone(), fps);
         while !stop.load(Ordering::Acquire) {
             unsafe {
-                if !IsWindow(Some(hwnd)).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon {
+                if !IsWindow(Some(hwnd)).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon || dxgi_broken(hmon) {
                     break; // se cerró o se movió a otro monitor: volver a empezar
                 }
                 // ~2,5 s de negro con la ventana visible Y mostrándose en el lienzo: probar la
@@ -224,7 +249,7 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
                     WGC_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     sub.stop.store(true, Ordering::Release);
                     crate::output::log_to_file(&format!("[CAPTURA] \"{title}\" sin imagen con DXGI (¿pantalla completa?): uso la captura de Windows"));
-                    crate::wgccap::run_window(hwnd, fps, feed, stop);
+                    crate::wgccap::run_window(hwnd, fps, feed, stop, true);
                     break;
                 }
                 *sub.crop.lock() = if IsIconic(hwnd).as_bool() { Crop::Hidden } else { client_rect(hwnd).map(Crop::Rect).unwrap_or(Crop::Hidden) };
@@ -236,6 +261,9 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
 }
 
 fn open(key: isize) -> Result<(DxgiDuplicationApi, RECT), String> {
+    if std::env::var("MCS_SIN_DXGI").is_ok() {
+        return Err("DXGI desactivado (MCS_SIN_DXGI)".into());
+    }
     let mon = Monitor::from_raw_hmonitor(key as *mut std::ffi::c_void);
     let api = DxgiDuplicationApi::new_options(mon, &[DxgiDuplicationFormat::Bgra8, DxgiDuplicationFormat::Rgba8]).map_err(|e| format!("No se pudo capturar la pantalla: {e}"))?;
     let desc = unsafe { api.output().GetDesc() }.map_err(|e| e.message())?;
@@ -271,14 +299,26 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
     let interval = Duration::from_micros(1_000_000 / fps.clamp(1, 120) as u64);
     let mut cursors: HashMap<isize, Option<CursorImg>> = HashMap::new();
     let mut scratch = Vec::new();
+    let mut fails = 0;
     'reopen: while prune(key, hub) {
         let (mut api, origin) = match open(key) {
-            Ok(v) => v,
+            Ok(v) => {
+                fails = 0;
+                v
+            }
             Err(e) => {
-                for s in hub.subs.lock().iter() {
-                    s.feed.set_error(e.clone());
+                fails += 1;
+                // 3 intentos seguidos: esta pantalla no se puede duplicar en este equipo
+                // (portátil con dos GPU, controlador sin soporte, escritorio remoto…): WGC
+                if fails == 3 {
+                    crate::output::log_to_file(&format!("[CAPTURA] DXGI no funciona en esta pantalla ({e}): uso la captura de Windows"));
+                    DXGI_BROKEN.lock().insert(key);
+                } else if fails < 3 {
+                    for s in hub.subs.lock().iter() {
+                        s.feed.set_error(e.clone());
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(if fails >= 3 { 200 } else { 1000 }));
                 continue;
             }
         };
@@ -446,7 +486,7 @@ mod tests {
         let wstop = Arc::new(AtomicBool::new(false));
         let (wf, ws) = (wfeed.clone(), wstop.clone());
         let hraw = hwnd.0 as isize;
-        let th = std::thread::spawn(move || crate::wgccap::run_window(HWND(hraw as *mut _), 30, &wf, &ws));
+        let th = std::thread::spawn(move || crate::wgccap::run_window(HWND(hraw as *mut _), 30, &wf, &ws, true));
         let wcount = |secs: u64| {
             let t = Instant::now();
             let (mut last, mut n) = (0, 0);
@@ -479,6 +519,43 @@ mod tests {
         assert_eq!(fb, 0, "cambió a la captura de Windows al ocultar la escena");
         assert!(c > 30, "no volvió la imagen al volver a la escena");
         assert!(w1 > 30 && w3 > 30, "la captura de Windows no se recuperó tras minimizar");
+    }
+
+    /// Sin DXGI (como en portátiles con dos GPU): la pantalla y una ventana se capturan con WGC.
+    #[test]
+    #[ignore]
+    fn no_dxgi_falls_back_to_wgc() {
+        // SAFETY: prueba única, antes de crear hilos de captura
+        unsafe { std::env::set_var("MCS_SIN_DXGI", "1") };
+        let mut np = std::process::Command::new("notepad.exe").spawn().expect("notepad");
+        std::thread::sleep(Duration::from_millis(1500));
+        let screen = Arc::new(Feed::default());
+        let win = Arc::new(Feed::default());
+        let s1 = start(Target::Monitor(1), 30, screen.clone());
+        let s2 = start(Target::Window { title: "Bloc de notas".into(), process: "notepad.exe".into() }, 30, win.clone());
+        let t = Instant::now();
+        let (mut a, mut b, mut la, mut lb) = (0, 0, 0, 0);
+        let mut size = (0, 0);
+        while t.elapsed() < Duration::from_secs(10) {
+            screen.touch();
+            win.touch();
+            if let Some((s, f)) = screen.take_if_newer(la) {
+                la = s;
+                a += 1;
+                size = (f.width, f.height);
+            }
+            if let Some((s, _)) = win.take_if_newer(lb) {
+                lb = s;
+                b += 1;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        s1.store(true, Ordering::Release);
+        s2.store(true, Ordering::Release);
+        let _ = np.kill();
+        println!("sin DXGI: pantalla {a} frames {size:?} · ventana {b} frames · errores {:?} / {:?}", screen.error.lock().clone(), win.error.lock().clone());
+        assert!(a > 0, "la pantalla no se capturó sin DXGI");
+        assert!(b > 0, "la ventana no se capturó sin DXGI");
     }
 }
 

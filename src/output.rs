@@ -320,8 +320,42 @@ impl OutputManager {
 
     /// Codificador: recibe NV12 y audio con la sincronía A/V y entrega MPEG-TS a `distribute`.
     fn start_libav(&mut self, s: &Settings, finished: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>, subs: &Subs) -> anyhow::Result<()> {
-        let (reader, writer) = std::io::pipe()?;
-        let (enc, warns) = crate::libav::LibEnc::new(s, &video_args(s), Box::new(writer), stats.clone(), finished.clone())?;
+        // si el codificador elegido no abre (controlador viejo, GPU ocupada, config copiada de otro
+        // PC), se prueban los demás y al final x264, que siempre está
+        let mut order = vec![s.encoder];
+        order.extend(Encoder::ALL.into_iter().filter(|e| *e != s.encoder && *e != Encoder::X264));
+        if s.encoder != Encoder::X264 {
+            order.push(Encoder::X264);
+        }
+        let mut last_err = None;
+        let mut opened = None;
+        for e in order {
+            let mut s2 = s.clone();
+            s2.encoder = e;
+            let (reader, writer) = std::io::pipe()?;
+            // pruebas: MCS_ENC_FALLA=h264_nvenc simula que ese codificador no abre
+            let forced = std::env::var("MCS_ENC_FALLA").is_ok_and(|v| v.split(',').any(|x| x == e.ffmpeg_name()));
+            let r = if forced { Err(anyhow::anyhow!("fallo simulado")) } else { crate::libav::LibEnc::new(&s2, &video_args(&s2), Box::new(writer), stats.clone(), finished.clone()) };
+            match r {
+                Ok(v) => {
+                    if e != s.encoder {
+                        push_line(&self.log, ENC_LABEL, Level::Warn, &format!("{} no se pudo abrir ({}): uso {}", s.encoder.label(), last_err.as_ref().map(|e: &anyhow::Error| e.to_string()).unwrap_or_default(), e.label()));
+                    }
+                    opened = Some((v, reader, s2));
+                    break;
+                }
+                Err(err) => {
+                    crate::output::log_to_file(&format!("[CODIFICADOR] {} falló al abrir: {err}", e.label()));
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        let Some(((enc, warns), reader, s_used)) = opened else {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("ningún codificador se pudo abrir")));
+        };
+        let s = &s_used;
         for w in warns {
             push_line(&self.log, ENC_LABEL, Level::Warn, &w);
         }
@@ -336,7 +370,7 @@ impl OutputManager {
         let (tx, atx, _, _) = self.spawn_inputs(s, Box::new(crate::libav::VideoIn(enc.clone())), Box::new(crate::libav::AudioIn(enc)), finished);
         self.hub.set(tx, atx);
         push_line(&self.log, ENC_LABEL, Level::Info, &format!("Codificador interno iniciado: {} ({}x{} @ {} fps, {})", crate::libav::version(), s.width, s.height, s.fps, s.encoder.label()));
-        self.enc = Some(EncProc { stats: stats.clone(), finished: finished.clone(), subs: subs.clone() });
+        self.enc = Some(EncProc { used: s.encoder, stats: stats.clone(), finished: finished.clone(), subs: subs.clone() });
         Ok(())
     }
 
@@ -664,7 +698,7 @@ impl OutputManager {
         if let Some(e) = &self.enc {
             e.subs.lock().push(Sub { kind, tx, started: false });
         }
-        self.push_log(kind, Level::Info, format!("Iniciado ({}x{} @ {} fps, {}; codificador compartido)", s.width, s.height, s.fps, s.encoder.label()));
+        self.push_log(kind, Level::Info, format!("Iniciado ({}x{} @ {} fps, {}; codificador compartido)", s.width, s.height, s.fps, self.enc.as_ref().map(|e| e.used).unwrap_or(s.encoder).label()));
         self.sessions.push(Session { kind, started: Instant::now(), stats, file, dest_errors, stopping: false, finished, exit_code });
         set_live(kind, true);
         Ok(())
@@ -962,6 +996,8 @@ fn stream_to(c: &mut crate::rtmp::Conn, rx: &Receiver<(Instant, Arc<crate::rtmp:
 }
 
 struct EncProc {
+    /// Codificador que se abrió de verdad (puede ser el de respaldo).
+    used: Encoder,
     stats: Arc<Mutex<Stats>>,
     finished: Arc<AtomicBool>,
     subs: Subs,

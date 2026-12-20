@@ -203,6 +203,8 @@ pub struct App {
     chat_input: String,
     /// None = todas las plataformas con sesión
     chat_target: Option<crate::chat::Platform>,
+    /// Motor gráfico y desde cuándo dibuja (a los 5 s se da por bueno, ver gpu.rs).
+    gpu_check: Option<(std::time::Instant, eframe::wgpu::Backend)>,
     accounts_open: bool,
     pub mixer: Arc<Mixer>,
     meters: HashMap<u64, [f32; 2]>,
@@ -252,9 +254,26 @@ impl App {
             let i = rs.adapter.get_info();
             crate::output::log_to_file(&format!("GPU: {} ({:?}, controlador {} {})", i.name, i.backend, i.driver, i.driver_info));
             // si la GPU se reinicia (TDR / controlador), queda el motivo y la app se reabre sola
-            rs.device.set_device_lost_callback(|reason, msg| {
+            let backend = i.backend;
+            *crate::gpu::CURRENT.lock().unwrap() = Some(backend);
+            // un error de validación de la GPU (p. ej. «Failed to wait for GPU to come idle» al
+            // reconfigurar la ventana con un juego ocupando la GPU) cerraba la app: se registra
+            // y se sigue; el siguiente frame lo reintenta
+            rs.device.on_uncaptured_error(std::sync::Arc::new(|e| {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n < 10 || n % 500 == 0 {
+                    let msg = e.to_string().replace('\n', " ");
+                    crate::output::log_to_file(&format!("[GPU] error recuperable #{}: {}", n + 1, msg.chars().take(300).collect::<String>()));
+                }
+            }));
+            rs.device.set_device_lost_callback(move |reason, msg| {
                 crate::output::log_to_file(&format!("[ERROR GRAVE] se perdió la GPU ({reason:?}): {msg}"));
-                crate::restart_if_live();
+                if reason != eframe::wgpu::DeviceLostReason::Destroyed {
+                    crate::gpu::on_lost(backend);
+                    crate::relaunch_after_gpu_loss();
+                }
             });
         }
         style(&cc.egui_ctx);
@@ -319,6 +338,7 @@ impl App {
             chat_auth: crate::chatauth::Auth::load(),
             chat_input: String::new(),
             chat_target: None,
+            gpu_check: Some((std::time::Instant::now(), rs.adapter.get_info().backend)),
             accounts_open: false,
             mixer,
             meters: HashMap::new(),
@@ -2663,6 +2683,29 @@ impl App {
                         ui.label("Actualizaciones");
                         ui.checkbox(&mut s.update_check, "Buscar al iniciar").on_hover_text("Solo consulta si hay una versión nueva; no envía datos tuyos");
                         ui.end_row();
+                        ui.label("Motor gráfico");
+                        ui.horizontal(|ui| {
+                            let cur = crate::gpu::cached_choice();
+                            let txt = |b: Option<eframe::wgpu::Backend>| b.map(crate::gpu::label).unwrap_or("Automático (recomendado)");
+                            let mut sel = cur;
+                            egui::ComboBox::from_id_salt("gpu").selected_text(txt(cur)).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut sel, None, txt(None));
+                                for b in crate::gpu::ORDER {
+                                    ui.selectable_value(&mut sel, Some(b), crate::gpu::label(b));
+                                }
+                            })
+                            .response
+                            .on_hover_text("Automático prueba DirectX 12, luego Vulkan y luego OpenGL: si uno falla con tu controlador, la app pasa sola al siguiente. Cámbialo solo si tienes cierres o imagen rara.");
+                            if sel != cur {
+                                crate::gpu::set_user_choice(sel);
+                            }
+                            let now = *crate::gpu::CURRENT.lock().unwrap();
+                            if let Some(n) = now {
+                                let pending = sel.is_some_and(|b| b != n);
+                                ui.label(egui::RichText::new(if pending { format!("ahora {} · se aplica al reiniciar", crate::gpu::label(n)) } else { format!("en uso: {}", crate::gpu::label(n)) }).size(11.0).color(MUTED));
+                            }
+                        });
+                        ui.end_row();
                         ui.label("FFmpeg");
                         ui.label(egui::RichText::new(if encoders.0 { crate::output::libav_status() } else { "Faltan las bibliotecas de FFmpeg: reinstala MultiCast Studio".into() }).size(11.0).color(if encoders.0 { MUTED } else { LIVE }));
                         ui.end_row();
@@ -3737,6 +3780,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let _diag = crate::diag::scope(crate::diag::Stage::Interfaz);
         let ctx = ui.ctx().clone();
+        if let Some((t, b)) = self.gpu_check
+            && t.elapsed() > std::time::Duration::from_secs(5)
+        {
+            self.gpu_check = None;
+            crate::gpu::mark_ok(b);
+            if std::env::var("MCS_TRAS_GPU").is_ok() {
+                self.toast(format!("La GPU se reinició (controlador). MultiCast se volvió a abrir solo con {}.", crate::gpu::label(b)), true);
+            }
+        }
         if crate::compositor::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = _frame.window_handle()

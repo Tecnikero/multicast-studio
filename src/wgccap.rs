@@ -22,9 +22,16 @@ fn now_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// De dónde sale el origen del frame en la pantalla (para colocar el cursor).
+#[derive(Clone, Copy)]
+pub enum Origin {
+    Window(isize),
+    Monitor(RECT),
+}
+
 struct Cap {
     feed: Arc<Feed>,
-    hwnd: isize,
+    origin: Origin,
     interval: Duration,
     last: Instant,
     scratch: Vec<u8>,
@@ -34,12 +41,12 @@ struct Cap {
 }
 
 impl GraphicsCaptureApiHandler for Cap {
-    type Flags = (Arc<Feed>, u32, isize, Arc<AtomicU64>);
+    type Flags = (Arc<Feed>, u32, Origin, Arc<AtomicU64>);
     type Error = String;
     fn new(ctx: Context<Self::Flags>) -> Result<Self, String> {
-        let (feed, fps, hwnd, arrived) = ctx.flags;
+        let (feed, fps, origin, arrived) = ctx.flags;
         let interval = Duration::from_micros(1_000_000 / fps.clamp(1, 120) as u64);
-        Ok(Self { feed, hwnd, interval, last: Instant::now() - interval, scratch: Vec::new(), cursors: HashMap::new(), arrived })
+        Ok(Self { feed, origin, interval, last: Instant::now() - interval, scratch: Vec::new(), cursors: HashMap::new(), arrived })
     }
     fn on_frame_arrived(&mut self, frame: &mut Frame, _c: InternalCaptureControl) -> Result<(), String> {
         self.arrived.store(now_ms(), Ordering::Relaxed);
@@ -47,9 +54,8 @@ impl GraphicsCaptureApiHandler for Cap {
             return Ok(());
         }
         self.last = Instant::now();
-        let hwnd = HWND(self.hwnd as *mut _);
         // pantalla completa: sin barra de título; en ventana se quita si se puede
-        let titled = frame.buffer_without_title_bar().is_ok();
+        let titled = matches!(self.origin, Origin::Window(_)) && frame.buffer_without_title_bar().is_ok();
         let buf = if titled { frame.buffer_without_title_bar() } else { frame.buffer() }.map_err(|e| e.to_string())?;
         let (w, h) = (buf.width(), buf.height());
         let data = buf.as_nopadding_buffer(&mut self.scratch);
@@ -61,10 +67,16 @@ impl GraphicsCaptureApiHandler for Cap {
         unsafe {
             let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
             if GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid() {
-                let origin = if titled { client_rect(hwnd) } else { None }.or_else(|| {
-                    let mut r = RECT::default();
-                    GetWindowRect(hwnd, &mut r).ok().map(|_| r)
-                });
+                let origin = match self.origin {
+                    Origin::Monitor(r) => Some(r),
+                    Origin::Window(h) => {
+                        let hwnd = HWND(h as *mut _);
+                        if titled { client_rect(hwnd) } else { None }.or_else(|| {
+                            let mut r = RECT::default();
+                            GetWindowRect(hwnd, &mut r).ok().map(|_| r)
+                        })
+                    }
+                };
                 if let Some(o) = origin {
                     let img = self.cursors.entry(ci.hCursor.0 as isize).or_insert_with(|| render_cursor(ci.hCursor));
                     if let Some(c) = img {
@@ -78,12 +90,12 @@ impl GraphicsCaptureApiHandler for Cap {
     }
 }
 
-/// Captura la ventana con WGC. Vuelve (para que se pruebe otra vez DXGI) si la ventana se
-/// cierra, deja de estar a pantalla completa, o si se está mostrando y WGC deja de entregar
-/// imagen unos segundos (si no, se quedaría el último frame congelado).
-pub fn run_window(hwnd: HWND, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
-    let item = Window::from_raw_hwnd(hwnd.0);
-    let arrived = Arc::new(AtomicU64::new(now_ms()));
+/// Arranca WGC sobre un elemento (ventana o monitor). Reintenta con el borde de serie si
+/// Windows 10 no deja quitarlo.
+fn start<T>(item: T, origin: Origin, fps: u32, feed: &Arc<Feed>, arrived: &Arc<AtomicU64>) -> Option<windows_capture::capture::CaptureControl<Cap, String>>
+where
+    T: TryInto<GraphicsCaptureItemType> + Copy + Send + 'static,
+{
     let mk = |border| {
         Settings::new(
             item,
@@ -93,22 +105,47 @@ pub fn run_window(hwnd: HWND, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            (feed.clone(), fps, hwnd.0 as isize, arrived.clone()),
+            (feed.clone(), fps, origin, arrived.clone()),
         )
     };
-    // Windows 10 antiguo no deja quitar el borde: reintentar con el de serie
-    let ctl = match Cap::start_free_threaded(mk(DrawBorderSettings::WithoutBorder)) {
-        Ok(c) => c,
+    match Cap::start_free_threaded(mk(DrawBorderSettings::WithoutBorder)) {
+        Ok(c) => Some(c),
         Err(_) => match Cap::start_free_threaded(mk(DrawBorderSettings::Default)) {
-            Ok(c) => c,
+            Ok(c) => Some(c),
             Err(e) => {
                 crate::output::log_to_file(&format!("[CAPTURA] la captura de Windows falló: {e}"));
-                feed.set_error(format!("No se pudo capturar la ventana: {e}"));
+                feed.set_error(format!("No se pudo capturar: {e}"));
                 std::thread::sleep(Duration::from_secs(2));
-                return;
+                None
             }
         },
-    };
+    }
+}
+
+/// Monitor con WGC (respaldo cuando DXGI no puede duplicar esa pantalla, p. ej. portátiles con
+/// dos GPU). Vuelve si se pide parar o si deja de entregar imagen (para reintentar).
+pub fn run_monitor(hmon: isize, rect: RECT, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
+    let arrived = Arc::new(AtomicU64::new(now_ms()));
+    let mon = windows_capture::monitor::Monitor::from_raw_hmonitor(hmon as *mut std::ffi::c_void);
+    let Some(ctl) = start(mon, Origin::Monitor(rect), fps, feed, &arrived) else { return };
+    crate::output::log_to_file("[CAPTURA] pantalla con la captura de Windows (DXGI no disponible)");
+    while !stop.load(Ordering::Acquire) && !ctl.is_finished() {
+        // un escritorio quieto no entrega frames: solo se reinicia si lleva mucho sin nada
+        if feed.wanted() && now_ms().saturating_sub(arrived.load(Ordering::Relaxed)) > 30_000 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = ctl.stop();
+}
+
+/// Captura la ventana con WGC. Vuelve (para que se pruebe otra vez DXGI) si la ventana se
+/// cierra, deja de estar a pantalla completa, o si se está mostrando y WGC deja de entregar
+/// imagen unos segundos (si no, se quedaría el último frame congelado).
+pub fn run_window(hwnd: HWND, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool, need_fullscreen: bool) {
+    let item = Window::from_raw_hwnd(hwnd.0);
+    let arrived = Arc::new(AtomicU64::new(now_ms()));
+    let Some(ctl) = start(item, Origin::Window(hwnd.0 as isize), fps, feed, &arrived) else { return };
     crate::output::log_to_file("[CAPTURA] captura de Windows iniciada");
     // tiempo visible y mostrándose sin recibir imagen
     let mut visible_since = Instant::now();
@@ -118,7 +155,7 @@ pub fn run_window(hwnd: HWND, fps: u32, feed: &Arc<Feed>, stop: &AtomicBool) {
             break;
         }
         let iconic = unsafe { IsIconic(hwnd).as_bool() };
-        if !iconic && !is_fullscreen(hwnd) {
+        if need_fullscreen && !iconic && !is_fullscreen(hwnd) {
             crate::output::log_to_file("[CAPTURA] la ventana ya no está a pantalla completa: vuelvo a la captura normal");
             break;
         }

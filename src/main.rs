@@ -10,6 +10,7 @@ mod config;
 mod diag;
 mod docks;
 mod dxgicap;
+mod gpu;
 mod chatauth;
 mod tiktok;
 mod wgccap;
@@ -64,6 +65,33 @@ pub fn restart_if_live() {
     std::process::exit(3);
 }
 
+/// Tras perder la GPU, la app se reabre sola (retomando el directo si lo había) en vez de
+/// quedarse cerrada.
+pub fn relaunch_after_gpu_loss() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let n: u32 = std::env::var("MCS_RESTARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if n >= 5 {
+        output::log_to_file("[REINICIO] demasiados fallos seguidos: no se reinicia más");
+        return;
+    }
+    let (s, r) = (output::LIVE_STREAM.load(Ordering::Acquire), output::LIVE_RECORD.load(Ordering::Acquire));
+    let what = [(s, "stream"), (r, "record")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(",");
+    output::log_to_file(&format!("[REINICIO] la GPU se reinició: la app se vuelve a abrir sola{}", if what.is_empty() { String::new() } else { format!(" y retoma: {what}") }));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut c = std::process::Command::new(exe);
+        c.env("MCS_RESTARTS", (n + 1).to_string()).env("MCS_TRAS_GPU", "1");
+        if !what.is_empty() {
+            c.env("MCS_RESUME", &what);
+        }
+        let _ = c.spawn();
+    }
+    std::process::exit(3);
+}
+
 fn main() -> eframe::Result {
     // la prueba automática nunca toca el perfil real: sin MCS_CONFIG_DIR usa uno dentro de su carpeta
     if let Ok(dir) = std::env::var("MCS_SELFTEST_DIR")
@@ -96,30 +124,12 @@ fn main() -> eframe::Result {
     // el resto de la configuración es la de eframe por defecto
     let mut wgpu_options = eframe::NativeOptions::default().wgpu_options;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut wgpu_options.wgpu_setup {
-        // DirectX 12 primero: con Vulkan, el controlador de NVIDIA perdía la GPU a veces
-        // ("driver implementation is at fault") y la app se cerraba. Vulkan queda de respaldo
-        // (o primero con MCS_GPU=vulkan).
-        use eframe::wgpu::{Backend, DeviceType};
-        let prefer_vk = std::env::var("MCS_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"));
-        c.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+        // motor gráfico con respaldo automático (ver gpu.rs)
+        let (prefer, backends) = gpu::pick();
+        c.instance_descriptor.backends = backends;
         c.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
-            let score = |a: &eframe::wgpu::Adapter| {
-                let i = a.get_info();
-                if surface.is_some_and(|s| !a.is_surface_supported(s)) || i.device_type == DeviceType::Cpu {
-                    return -1;
-                }
-                let gpu = match i.device_type {
-                    DeviceType::DiscreteGpu => 20,
-                    DeviceType::IntegratedGpu => 10,
-                    _ => 0,
-                };
-                let backend = match (i.backend, prefer_vk) {
-                    (Backend::Dx12, false) | (Backend::Vulkan, true) => 2,
-                    _ => 1,
-                };
-                gpu + backend
-            };
-            adapters.iter().filter(|a| score(a) >= 0).max_by_key(|a| score(a)).cloned().ok_or_else(|| "no hay GPU compatible".to_string())
+            let ok = |a: &&eframe::wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s)) && gpu::score(&a.get_info(), prefer) >= 0;
+            adapters.iter().filter(ok).max_by_key(|a| gpu::score(&a.get_info(), prefer)).cloned().ok_or_else(|| "no hay GPU compatible".to_string())
         }));
         let base = c.device_descriptor.clone();
         c.device_descriptor = std::sync::Arc::new(move |adapter| {
