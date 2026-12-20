@@ -3237,12 +3237,10 @@ impl App {
                             } else {
                                 if ui.button("Iniciar sesión").clicked() {
                                     let n = notify.clone();
+                                    let apps = crate::chatauth::effective(&apps);
                                     match p {
-                                        CP::Twitch => {
-                                            let cid = if apps.twitch_client_id.trim().is_empty() { crate::chatauth::TWITCH_CLIENT_ID.to_string() } else { apps.twitch_client_id.trim().to_string() };
-                                            auth.login_twitch(cid, n);
-                                        }
-                                        _ => auth.login_kick(apps.kick_client_id.trim().to_string(), apps.kick_secret.trim().to_string(), n),
+                                        CP::Twitch => auth.login_twitch(apps.twitch_client_id, n),
+                                        _ => auth.login_kick(apps.kick_client_id, apps.kick_secret, n),
                                     }
                                 }
                                 if let crate::chatauth::Login::Error(e) = &login {
@@ -3251,7 +3249,9 @@ impl App {
                             }
                         });
                     }
-                    ui.collapsing("Apps de desarrollador", |ui| {
+                    let built = crate::chatauth::builtin();
+                    let has_builtin = !built.twitch_client_id.is_empty() && !built.kick_client_id.is_empty();
+                    egui::CollapsingHeader::new(if has_builtin { "Apps propias (opcional)" } else { "Apps de desarrollador" }).show(ui, |ui| {
                         let mut s = shared.lock();
                         let before = s.cfg.chat_apps.clone();
                         egui::Grid::new("chat_apps").num_columns(2).show(ui, |ui| {

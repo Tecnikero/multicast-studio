@@ -11,8 +11,32 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// ID de cliente de la app de MultiCast en Twitch (público). Vacío = el usuario pone el suyo.
-pub const TWITCH_CLIENT_ID: &str = "";
+mod keys {
+    include!(concat!(env!("OUT_DIR"), "/chat_keys.rs"));
+}
+
+fn unmask(k: (&[u8], &[u8])) -> String {
+    String::from_utf8(k.0.iter().zip(k.1).map(|(a, b)| a ^ b).collect()).unwrap_or_default()
+}
+
+/// Apps propias del desarrollador incluidas al compilar (vacías si no se dieron).
+pub fn builtin() -> ChatApps {
+    ChatApps { twitch_client_id: unmask(keys::TWITCH_ID), kick_client_id: unmask(keys::KICK_ID), kick_secret: unmask(keys::KICK_SECRET), ..Default::default() }
+}
+
+/// Las del usuario si las puso; si no, las incluidas.
+pub fn effective(user: &ChatApps) -> ChatApps {
+    let b = builtin();
+    let pick = |u: &str, b: String| if u.trim().is_empty() { b } else { u.trim().to_string() };
+    let kick_user = !user.kick_client_id.trim().is_empty();
+    ChatApps {
+        twitch_client_id: pick(&user.twitch_client_id, b.twitch_client_id),
+        kick_client_id: pick(&user.kick_client_id, b.kick_client_id),
+        // el secreto va con su ID: no mezclar el ID del usuario con el secreto incluido
+        kick_secret: if kick_user { user.kick_secret.trim().to_string() } else { b.kick_secret },
+        ..Default::default()
+    }
+}
 /// Dirección de vuelta registrada en la app de Kick.
 pub const KICK_REDIRECT: &str = "http://localhost:53682/callback";
 const KICK_PORT: u16 = 53682;
@@ -427,7 +451,8 @@ impl Auth {
         let me = self.clone();
         std::thread::spawn(move || {
             let chans = chans.normalized();
-            let cid = if apps.twitch_client_id.trim().is_empty() { TWITCH_CLIENT_ID.to_string() } else { apps.twitch_client_id.trim().to_string() };
+            let apps = effective(&apps);
+            let cid = apps.twitch_client_id.clone();
             let mut errs = Vec::new();
             let mut sent = Vec::new();
             for p in to {
