@@ -16,14 +16,14 @@ use windows_capture::dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationF
 use windows_capture::monitor::Monitor;
 
 /// Imagen de un cursor: BGRA premultiplicado, tamaño y punto activo.
-struct CursorImg {
+pub(crate) struct CursorImg {
     w: i32,
     h: i32,
-    hot: (i32, i32),
+    pub(crate) hot: (i32, i32),
     bgra: Vec<u8>,
 }
 
-fn render_cursor(hc: HCURSOR) -> Option<CursorImg> {
+pub(crate) fn render_cursor(hc: HCURSOR) -> Option<CursorImg> {
     unsafe {
         let mut ii = ICONINFO::default();
         GetIconInfo(hc.into(), &mut ii).ok()?;
@@ -78,7 +78,7 @@ fn render_cursor(hc: HCURSOR) -> Option<CursorImg> {
 }
 
 /// Mezcla el cursor (premultiplicado) en un frame BGRA/RGBA sin relleno.
-fn blend_cursor(frame: &mut [u8], fw: u32, fh: u32, is_bgra: bool, c: &CursorImg, x0: i32, y0: i32) {
+pub(crate) fn blend_cursor(frame: &mut [u8], fw: u32, fh: u32, is_bgra: bool, c: &CursorImg, x0: i32, y0: i32) {
     for cy in 0..c.h {
         let y = y0 + cy;
         if y < 0 || y >= fh as i32 {
@@ -138,6 +138,9 @@ struct Sub {
 struct Hub {
     subs: parking_lot::Mutex<Vec<Arc<Sub>>>,
 }
+
+/// Veces que una ventana pasó a la captura de Windows (pruebas).
+pub(crate) static WGC_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static HUBS: std::sync::LazyLock<parking_lot::Mutex<HashMap<isize, Arc<Hub>>>> = std::sync::LazyLock::new(Default::default);
 
@@ -212,10 +215,13 @@ fn track_window(title: &str, process: &str, fps: u32, feed: &Arc<Feed>, stop: &A
                 if !IsWindow(Some(hwnd)).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon {
                     break; // se cerró o se movió a otro monitor: volver a empezar
                 }
-                // ~2 s de negro con la ventana visible: probar la captura de Windows (WGC)
-                if IsIconic(hwnd).as_bool() {
+                // ~2,5 s de negro con la ventana visible Y mostrándose en el lienzo: probar la
+                // captura de Windows (WGC). Si la fuente no se muestra (otra escena activa) no le
+                // llegan frames: eso no es «negro» y no debe cambiar de captura.
+                if IsIconic(hwnd).as_bool() || !feed.wanted() {
                     *sub.good.lock() = Instant::now();
                 } else if is_fullscreen(hwnd) && sub.good.lock().elapsed() > Duration::from_millis(2500) {
+                    WGC_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     sub.stop.store(true, Ordering::Release);
                     crate::output::log_to_file(&format!("[CAPTURA] \"{title}\" sin imagen con DXGI (¿pantalla completa?): uso la captura de Windows"));
                     crate::wgccap::run_window(hwnd, fps, feed, stop);
@@ -237,7 +243,7 @@ fn open(key: isize) -> Result<(DxgiDuplicationApi, RECT), String> {
 }
 
 /// Área de cliente de la ventana en coordenadas de pantalla (sin barra de título ni bordes).
-fn client_rect(hwnd: HWND) -> Option<RECT> {
+pub(crate) fn client_rect(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r).ok()?;
@@ -399,6 +405,81 @@ mod tests {
         }
         assert_eq!((f.width as i32, f.height as i32), (r.right - r.left, r.bottom - r.top));
     }
+
+    /// Reproduce el fallo del directo: juego a pantalla completa, se cambia a otra escena (la
+    /// fuente deja de mostrarse) y se vuelve. Antes eso pasaba a la captura de Windows y podía
+    /// quedarse congelada. Necesita MCS_JUEGO_PS1 (ventana de prueba a pantalla completa).
+    #[test]
+    #[ignore]
+    fn game_scene_switch_keeps_capturing() {
+        let ps1 = std::env::var("MCS_JUEGO_PS1").expect("MCS_JUEGO_PS1");
+        let mut g = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &ps1, "-Secs", "40"]).spawn().expect("ventana");
+        std::thread::sleep(Duration::from_millis(2500));
+        let feed = Arc::new(Feed::default());
+        let stop = start(Target::Window { title: "MCS-PRUEBA-JUEGO".into(), process: String::new() }, 30, feed.clone());
+        let fb0 = WGC_FALLBACKS.load(Ordering::Relaxed);
+        let count = |secs: u64, show: bool| {
+            let t = Instant::now();
+            let mut last = 0;
+            let mut n = 0;
+            while t.elapsed() < Duration::from_secs(secs) {
+                if show {
+                    feed.touch();
+                }
+                if let Some((s, _)) = feed.take_if_newer(last) {
+                    last = s;
+                    n += 1;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            n
+        };
+        let a = count(3, true);
+        let b = count(6, false); // otra escena activa: la fuente no se dibuja
+        let c = count(3, true);
+        let fb = WGC_FALLBACKS.load(Ordering::Relaxed) - fb0;
+        println!("frames: juego {a} · otra escena {b} · vuelta {c} · cambios a WGC {fb} · error {:?}", feed.error.lock().clone());
+        // captura de Windows directa sobre la misma ventana: minimizar y restaurar
+        let hwnd = crate::sources::find_window("MCS-PRUEBA-JUEGO", "").map(|w| HWND(w.as_raw_hwnd())).expect("ventana");
+        stop.store(true, Ordering::Release);
+        let wfeed = Arc::new(Feed::default());
+        let wstop = Arc::new(AtomicBool::new(false));
+        let (wf, ws) = (wfeed.clone(), wstop.clone());
+        let hraw = hwnd.0 as isize;
+        let th = std::thread::spawn(move || crate::wgccap::run_window(HWND(hraw as *mut _), 30, &wf, &ws));
+        let wcount = |secs: u64| {
+            let t = Instant::now();
+            let (mut last, mut n) = (0, 0);
+            while t.elapsed() < Duration::from_secs(secs) {
+                wfeed.touch();
+                if let Some((s, _)) = wfeed.take_if_newer(last) {
+                    last = s;
+                    n += 1;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            n
+        };
+        let w1 = wcount(3);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        let w2 = wcount(3);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let w3 = wcount(4);
+        let alive = !th.is_finished();
+        wstop.store(true, Ordering::Release);
+        let _ = th.join();
+        let _ = g.kill();
+        println!("WGC: antes {w1} · minimizada {w2} · restaurada {w3} · sigue activa {alive}");
+        assert!(a > 30, "sin imagen del juego");
+        assert_eq!(fb, 0, "cambió a la captura de Windows al ocultar la escena");
+        assert!(c > 30, "no volvió la imagen al volver a la escena");
+        assert!(w1 > 30 && w3 > 30, "la captura de Windows no se recuperó tras minimizar");
+    }
 }
 
 /// ¿Frame (casi) negro? Muestra ~256 píxeles repartidos.
@@ -416,7 +497,7 @@ fn is_black(data: &[u8]) -> bool {
 
 /// ¿La ventana ocupa su monitor entero? (solo ahí se cambia de captura: una ventana normal
 /// quieta tampoco entrega frames nuevos y no debe cambiar)
-fn is_fullscreen(hwnd: HWND) -> bool {
+pub(crate) fn is_fullscreen(hwnd: HWND) -> bool {
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);

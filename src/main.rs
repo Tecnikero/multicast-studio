@@ -96,6 +96,31 @@ fn main() -> eframe::Result {
     // el resto de la configuración es la de eframe por defecto
     let mut wgpu_options = eframe::NativeOptions::default().wgpu_options;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut wgpu_options.wgpu_setup {
+        // DirectX 12 primero: con Vulkan, el controlador de NVIDIA perdía la GPU a veces
+        // ("driver implementation is at fault") y la app se cerraba. Vulkan queda de respaldo
+        // (o primero con MCS_GPU=vulkan).
+        use eframe::wgpu::{Backend, DeviceType};
+        let prefer_vk = std::env::var("MCS_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"));
+        c.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+        c.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+            let score = |a: &eframe::wgpu::Adapter| {
+                let i = a.get_info();
+                if surface.is_some_and(|s| !a.is_surface_supported(s)) || i.device_type == DeviceType::Cpu {
+                    return -1;
+                }
+                let gpu = match i.device_type {
+                    DeviceType::DiscreteGpu => 20,
+                    DeviceType::IntegratedGpu => 10,
+                    _ => 0,
+                };
+                let backend = match (i.backend, prefer_vk) {
+                    (Backend::Dx12, false) | (Backend::Vulkan, true) => 2,
+                    _ => 1,
+                };
+                gpu + backend
+            };
+            adapters.iter().filter(|a| score(a) >= 0).max_by_key(|a| score(a)).cloned().ok_or_else(|| "no hay GPU compatible".to_string())
+        }));
         let base = c.device_descriptor.clone();
         c.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut d = base(adapter);
