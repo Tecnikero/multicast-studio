@@ -1,3 +1,24 @@
+# MultiCast Studio 0.2.0-beta.6 (beta cerrada)
+
+## Nuevo
+- **Ventana «Plataformas»** (Ajustes → Plataformas): cuenta, emisión, canal de chat y clave de
+  cada plataforma en un solo sitio. Arriba queda un único botón «Ajustes» con todas las secciones.
+- **Clave de emisión automática**: al conectar tu cuenta de Twitch o Kick se trae sola.
+- **Emotes en el chat**: Twitch, Kick, BetterTTV, FFZ y 7TV. Se activan en Chat → Opciones.
+- Mensajes enviados al momento en tu chat y menos espera al enviarlos.
+- Menos retraso en el directo con NVENC, QuickSync y AMF.
+- **Más compatibilidad**: si un motor gráfico o el controlador falla, la app prueba otro
+  (DirectX 12, Vulkan u OpenGL; se puede elegir en Ajustes → Avanzado). Si el codificador de la
+  tarjeta no abre, usa otro o el de CPU. Si la captura DXGI no funciona, usa la de Windows.
+
+## Corregido
+- Enviar un mensaje al chat dejaba la app «No responde».
+- Cambiar de una escena de juego al escritorio congelaba la imagen y el cursor salía en el
+  directo pero no en tu pantalla.
+- Las ventanas de diálogo se movían solas al cambiar el tamaño de la ventana.
+- «Iniciar sesión» abría la carpeta Documentos.
+- Si la ventana deja de responder, el registro guarda dónde se quedó parada para diagnosticarlo.
+
 # MultiCast Studio 0.2.0-beta.5 (beta cerrada)
 
 ## Nuevo
