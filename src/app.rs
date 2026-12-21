@@ -26,6 +26,182 @@ enum Handle {
     Resize { left: bool, top: bool, right: bool, bottom: bool },
 }
 
+/// Altos de filas ya medidos: las que quedan fuera de la vista no se vuelven a maquetar.
+struct RowCache<K> {
+    key: (u32, u32, bool),
+    h: HashMap<K, f32>,
+}
+
+impl<K> Default for RowCache<K> {
+    fn default() -> Self {
+        Self { key: (0, 0, false), h: HashMap::new() }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy + std::fmt::Debug> RowCache<K> {
+    /// Dibuja la fila si se ve (o si aún no se sabe su alto); si no, solo deja el hueco.
+    fn row(&mut self, ui: &mut egui::Ui, k: K, draw: impl FnOnce(&mut egui::Ui)) {
+        let top = ui.cursor().min.y;
+        let clip = ui.clip_rect();
+        if let Some(h) = self.h.get(&k)
+            && (top + h < clip.min.y - 40.0 || top > clip.max.y + 40.0)
+        {
+            ui.allocate_space(Vec2::new(ui.available_width(), *h));
+            return;
+        }
+        let r = ui.push_id(k, draw).response.rect;
+        self.h.insert(k, r.height());
+    }
+
+    /// Lo medido solo vale para este ancho, letra y modo.
+    fn set_key(&mut self, w: f32, font: f32, flag: bool) {
+        let k = (w.round() as u32, (font * 10.0) as u32, flag);
+        if self.key != k {
+            self.key = k;
+            self.h.clear();
+        }
+    }
+}
+
+/// Deshacer / rehacer de escenas y fuentes. Los pasos se cierran al guardar (medio segundo sin
+/// cambios), así un arrastre entero es un solo paso.
+#[derive(Default)]
+struct Undo {
+    /// Último estado cerrado.
+    base: Vec<Scene>,
+    back: Vec<Snapshot>,
+    fwd: Vec<Snapshot>,
+}
+
+struct Snapshot {
+    scenes: Vec<Scene>,
+    /// Volumen de los vídeos (por si se recupera uno borrado).
+    media: Vec<(u64, Fader)>,
+}
+
+impl Undo {
+    const MAX: usize = 50;
+
+    fn media(c: &Config) -> Vec<(u64, Fader)> {
+        c.audio.media.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// Cierra el paso en curso si las escenas cambiaron.
+    fn commit(&mut self, c: &Config) {
+        if self.base == c.scenes {
+            return;
+        }
+        if !self.base.is_empty() {
+            let scenes = std::mem::take(&mut self.base);
+            self.back.push(Snapshot { scenes, media: Self::media(c) });
+            if self.back.len() > Self::MAX {
+                self.back.remove(0);
+            }
+            self.fwd.clear();
+        }
+        self.base = c.scenes.clone();
+    }
+
+    /// El tamaño automático de una fuente nueva no es un paso aparte.
+    fn absorb(&mut self, it: &Item) {
+        for b in self.base.iter_mut().flat_map(|s| s.items.iter_mut()).filter(|b| b.id == it.id) {
+            (b.x, b.y, b.w, b.h) = (it.x, it.y, it.w, it.h);
+        }
+    }
+
+    /// Aplica el paso anterior (o siguiente). false = no hay más.
+    fn step(&mut self, c: &mut Config, redo: bool) -> bool {
+        self.commit(c);
+        let (from, to) = if redo { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
+        let Some(s) = from.pop() else { return false };
+        let media = Self::media(c);
+        to.push(Snapshot { scenes: std::mem::take(&mut c.scenes), media });
+        c.scenes = s.scenes;
+        for (id, f) in s.media {
+            c.audio.media.entry(id).or_insert(f);
+        }
+        if !c.scenes.iter().any(|x| x.id == c.active_scene)
+            && let Some(first) = c.scenes.first()
+        {
+            c.active_scene = first.id;
+        }
+        self.base = c.scenes.clone();
+        true
+    }
+}
+
+/// Lo que se puede hacer con una escena desde su menú (clic derecho) o los botones.
+#[derive(Clone, Copy)]
+enum SceneAct {
+    Rename,
+    Duplicate,
+    Up,
+    Down,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Eye,
+    Lock,
+}
+
+/// Botón pequeño con icono dibujado (la letra de la app no trae estos símbolos).
+fn icon_button(ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tip));
+    let p = ui.painter();
+    if r.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(58));
+    }
+    let col = match (icon, on, r.hovered()) {
+        (Icon::Lock, true, _) => Color32::from_rgb(241, 196, 15),
+        (_, true, _) => Color32::from_gray(215),
+        (_, false, true) => Color32::from_gray(170),
+        (_, false, false) => Color32::from_gray(95),
+    };
+    let st = egui::Stroke::new(1.5, col);
+    let c = rect.center();
+    match icon {
+        Icon::Eye => {
+            // párpados: dos arcos; pupila; tachado si está oculta
+            let arc = |up: f32| (0..=10).map(|i| { let t = i as f32 / 10.0; Pos2::new(c.x - 7.0 + 14.0 * t, c.y + up * 4.6 * (std::f32::consts::PI * t).sin()) }).collect::<Vec<_>>();
+            p.add(egui::Shape::line(arc(-1.0), st));
+            p.add(egui::Shape::line(arc(1.0), st));
+            p.circle_filled(c, 2.2, col);
+            if !on {
+                p.line_segment([c + Vec2::new(-6.0, 5.5), c + Vec2::new(6.0, -5.5)], st);
+            }
+        }
+        Icon::Lock => {
+            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.5), Vec2::new(10.0, 7.5));
+            p.rect_filled(body, CornerRadius::same(2), col);
+            // arco: cerrado, o girado hacia un lado si está libre
+            let x = if on { 0.0 } else { 4.0 };
+            let mut pts = vec![Pos2::new(c.x - 3.0 + x, body.top())];
+            pts.extend((0..=8).map(|i| { let a = std::f32::consts::PI * (1.0 - i as f32 / 8.0); Pos2::new(c.x + x + 3.0 * a.cos(), c.y - 3.5 - 3.0 * a.sin()) }));
+            pts.push(Pos2::new(c.x + 3.0 + x, if on { body.top() } else { c.y - 2.0 }));
+            p.add(egui::Shape::line(pts, st));
+        }
+    }
+    r.on_hover_text(tip).clicked()
+}
+
+/// Lo que se puede hacer con una fuente desde su menú (clic derecho).
+enum ItemAct {
+    Props,
+    Duplicate,
+    CopyTo(u64),
+    Fit(bool),
+    Center,
+    Flip,
+    Vis,
+    Lock,
+    Move(i32),
+    Restart,
+    Delete,
+}
+
 struct Drag {
     id: u64,
     handle: Handle,
@@ -209,7 +385,20 @@ pub struct App {
     gpu_check: Option<(std::time::Instant, eframe::wgpu::Backend)>,
     accounts_open: bool,
     /// Mensajes del chat para dibujar: (versión, copia).
-    chat_view: (u64, Arc<Vec<crate::chat::ChatMsg>>),
+    chat_view: (u64, Vec<Arc<crate::chat::ChatMsg>>),
+    /// Alto ya medido de cada mensaje del chat (por su dirección) y de cada evento.
+    chat_rows: RowCache<usize>,
+    ev_rows: RowCache<Instant>,
+    /// Escala de la interfaz elegida en la barra pero aún sin soltar.
+    scale_edit: Option<f32>,
+    /// Escala aplicada y última vista en egui (para adoptar Ctrl + / Ctrl −).
+    zoom: (f32, f32),
+    undo: Undo,
+    /// Solo la vista previa (F11): paneles escondidos.
+    focus_mode: bool,
+    /// La grabación en marcha la empezó la emisión: se para con ella.
+    auto_rec: bool,
+    save_err: Arc<Mutex<Option<String>>>,
     pub mixer: Arc<Mixer>,
     meters: HashMap<u64, [f32; 2]>,
     master_meter: [f32; 2],
@@ -346,7 +535,15 @@ impl App {
             emote_cache: Default::default(),
             gpu_check: Some((std::time::Instant::now(), rs.adapter.get_info().backend)),
             accounts_open: false,
-            chat_view: (u64::MAX, Arc::new(Vec::new())),
+            chat_view: (u64::MAX, Vec::new()),
+            chat_rows: RowCache::default(),
+            ev_rows: RowCache::default(),
+            scale_edit: None,
+            zoom: (1.0, 1.0),
+            undo: Undo::default(),
+            focus_mode: false,
+            auto_rec: false,
+            save_err: Default::default(),
             mixer,
             meters: HashMap::new(),
             master_meter: [0.0; 2],
@@ -383,6 +580,11 @@ impl App {
             dock_rects: Vec::new(),
         };
         app.sync_sources();
+        app.mixer.spawn_watch();
+        {
+            let s = app.shared.lock();
+            app.undo.commit(&s.cfg);
+        }
         let keys = app.shared.lock().cfg.hotkeys.clone();
         app.hotkeys.set(&keys);
         if !app.encoders.0 {
@@ -730,7 +932,7 @@ impl App {
         let failed = self.hotkeys.failed.lock().clone();
         let mut open = true;
         let mut clear = None;
-        egui::Window::new("Atajos de teclado").open(&mut open).collapsible(false).default_width(460.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+        dialog_window(ctx, "Atajos de teclado", 460.0, 500.0).open(&mut open).show(ctx, |ui| {
             ui.label(egui::RichText::new("Funcionan en todo Windows, también jugando. Pulsa un botón y luego la combinación (Esc cancela, Retroceso borra).").color(MUTED));
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -839,7 +1041,7 @@ impl App {
         id
     }
 
-    fn remove_item(&mut self, id: u64) {
+    pub fn remove_item(&mut self, id: u64) {
         self.with_cfg(|c| {
             for sc in &mut c.scenes {
                 sc.items.retain(|i| i.id != id);
@@ -934,7 +1136,12 @@ impl App {
             let s = self.shared.lock();
             (s.cfg.settings.clone(), s.cfg.destinations.clone())
         };
-        match self.outputs.start(kind, &settings, &dests) {
+        let started = self.outputs.start(kind, &settings, &dests);
+        if started.is_ok() && kind == Kind::Stream && settings.record_with_stream && !self.outputs.is_active(Kind::Record) {
+            self.start_output(Kind::Record);
+            self.auto_rec = self.outputs.is_active(Kind::Record);
+        }
+        match started {
             Ok(()) => self.toast(
                 match kind {
                     Kind::Stream => "● ¡En directo! Enviando a todos los destinos activos.",
@@ -968,6 +1175,7 @@ impl App {
                         it.w = (size.0 as f32 * k).round();
                         it.h = (size.1 as f32 * k).round();
                         self.rescale.remove(&it.id);
+                        self.undo.absorb(it);
                         changed = true;
                     }
                 }
@@ -984,6 +1192,7 @@ impl App {
                 it.h = (fh as f32 * k).round();
                 it.x = ((cw - it.w) / 2.0).round();
                 it.y = ((ch - it.h) / 2.0).round();
+                self.undo.absorb(it);
                 changed = true;
             }
         }
@@ -1055,6 +1264,7 @@ impl App {
                     Settings,
                     Hotkeys,
                     Layout,
+                    Focus,
                     Import,
                     About,
                 }
@@ -1073,10 +1283,14 @@ impl App {
                         item(ui, "General", "Vídeo, audio, codificador, grabación y avanzado", Pick::Settings);
                         item(ui, "Atajos", "Atajos de teclado globales: funcionan aunque estés en el juego", Pick::Hotkeys);
                         item(ui, "Distribución", "Activa la edición: arrastra los paneles a donde quieras", Pick::Layout);
+                        item(ui, "Solo vista previa   (F11)", "Esconde los paneles para ver la escena en grande", Pick::Focus);
                         item(ui, "Importar de OBS", "Trae tus escenas, fuentes, audio, perfil y docks de OBS Studio", Pick::Import);
                         ui.separator();
                         item(ui, "Acerca de", "Versión, notas, actualizaciones y exportar diagnóstico", Pick::About);
                     });
+                }
+                if self.focus_mode && ui.button("Mostrar paneles").on_hover_text("F11").clicked() {
+                    self.focus_mode = false;
                 }
                 let upd = self.upd.lock().clone();
                 if !self.upd_hidden
@@ -1100,6 +1314,7 @@ impl App {
                         self.hk_capture = None;
                     }
                     Pick::Layout => self.layout_open = !self.layout_open,
+                    Pick::Focus => self.focus_mode = !self.focus_mode,
                     Pick::Import => self.open_import(),
                     Pick::About => self.open_about(),
                 }
@@ -1261,7 +1476,7 @@ impl App {
             }
         }
 
-        if resp.drag_started()
+        if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let p = to_canvas(pos);
@@ -1284,6 +1499,29 @@ impl App {
             && let Some(id) = self.selected
         {
             self.open_properties(id);
+        }
+
+        if resp.secondary_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            // también las bloqueadas: es la forma de desbloquearlas desde aquí
+            let p = to_canvas(pos);
+            self.selected = hit(p).or_else(|| items.iter().rev().find(|i| i.visible && p.x >= i.x && p.x <= i.x + i.w && p.y >= i.y && p.y <= i.y + i.h).map(|i| i.id));
+        }
+        let mut act = None;
+        let menu_item = self.selected.and_then(|id| items.iter().find(|i| i.id == id));
+        resp.context_menu(|ui| match menu_item {
+            Some(it) => act = Self::item_menu(ui, it, &self.other_scenes(), false).map(|a| (it.id, a)),
+            None => {
+                if ui.button("Añadir fuente").clicked() {
+                    self.dialog = Some(Dialog::AddSource { step: AddStep::Pick });
+                    ui.close();
+                }
+            }
+        });
+        if let Some((id, a)) = act {
+            self.item_act(id, a);
+            return;
         }
 
         if let Some(d) = &self.drag {
@@ -1378,6 +1616,19 @@ impl App {
             }
         }
 
+        // teclado: deshacer, rehacer y duplicar (si no se está escribiendo en un campo)
+        if self.dialog.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+            use egui::{Key, Modifiers};
+            let (undo, redo, dup) = ui.input_mut(|i| {
+                let redo = i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z) || i.consume_key(Modifiers::CTRL, Key::Y);
+                (i.consume_key(Modifiers::CTRL, Key::Z), redo, i.consume_key(Modifiers::CTRL, Key::D))
+            });
+            if undo || redo {
+                self.undo_step(redo);
+            } else if dup && let Some(id) = self.selected {
+                self.copy_item(id, None);
+            }
+        }
         // teclado: flechas y Supr
         if self.dialog.is_none()
             && let Some(id) = self.selected
@@ -1409,39 +1660,49 @@ impl App {
                 });
             }
             if del {
-                self.remove_item(id);
+                self.item_act(id, ItemAct::Delete);
             }
         }
 
-        let hint = "Clic: seleccionar · arrastrar: mover · bordes: escalar (Shift = libre, Ctrl = sin imán) · doble clic: propiedades · Supr: borrar";
-        ui.painter().text(
-            Pos2::new(avail.center().x, rect.bottom() + 10.0),
-            egui::Align2::CENTER_CENTER,
-            hint,
-            egui::FontId::proportional(11.0),
-            MUTED,
-        );
+        let hint = "Arrastrar: mover · bordes: escalar (Shift = libre, Ctrl = sin imán) · clic derecho: opciones · Ctrl+Z: deshacer · F11: solo vista previa";
+        // la ayuda más larga que quepa (cortada por los lados no se entendía)
+        for t in [hint, "Clic derecho: opciones · Ctrl+Z: deshacer · F11: solo vista previa", "Clic derecho: opciones"] {
+            let g = ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(11.0), MUTED);
+            if g.size().x <= avail.width() {
+                ui.painter().galley(Pos2::new(avail.center().x - g.size().x / 2.0, rect.bottom() + 10.0 - g.size().y / 2.0), g, MUTED);
+                break;
+            }
+        }
     }
 
     fn scenes_dock(&mut self, ui: &mut egui::Ui) {
         dock_title(ui, "ESCENAS");
+        let live = self.outputs.is_active(Kind::Stream);
         let (scenes, active): (Vec<(u64, String)>, u64) = {
             let s = self.shared.lock();
             (s.cfg.scenes.iter().map(|s| (s.id, s.name.clone())).collect(), s.cfg.active_scene)
         };
+        let mut act = None;
         egui::ScrollArea::vertical().id_salt("scenes").max_height(ui.available_height() - 34.0).show(ui, |ui| {
             for (i, (id, name)) in scenes.iter().enumerate() {
-                let label = if *id == active { format!("{name}   • EN VIVO") } else { name.clone() };
-                let r = ui.add_sized([ui.available_width(), 24.0], egui::Button::selectable(*id == active, label));
+                let mark = if *id == active && live { "• EN VIVO" } else { "" };
+                let r = ui.add_sized([ui.available_width(), 24.0], egui::Button::selectable(*id == active, name).wrap_mode(egui::TextWrapMode::Truncate).right_text(egui::RichText::new(mark).size(11.0).color(LIVE)));
                 if r.clicked() {
                     self.switch_scene(*id);
                 }
                 if r.double_clicked() {
                     self.dialog = Some(Dialog::RenameScene { id: *id, name: name.clone(), is_new: false });
                 }
-                if i < 9 {
-                    r.on_hover_text(format!("Atajo: Ctrl+{}", i + 1));
-                }
+                let r = if i < 9 { r.on_hover_text(format!("Atajo: Ctrl+{} · clic derecho: opciones", i + 1)) } else { r };
+                r.context_menu(|ui| {
+                    ui.set_min_width(150.0);
+                    for (t, a) in [("Renombrar", SceneAct::Rename), ("Duplicar", SceneAct::Duplicate), ("Subir", SceneAct::Up), ("Bajar", SceneAct::Down), ("Eliminar", SceneAct::Delete)] {
+                        if ui.button(t).clicked() {
+                            act = Some((*id, a));
+                            ui.close();
+                        }
+                    }
+                });
             }
         });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1451,53 +1712,100 @@ impl App {
                     self.dialog = Some(Dialog::RenameScene { id: 0, name: format!("Escena {n}"), is_new: true });
                 }
                 if ui.button("−").on_hover_text("Eliminar escena").clicked() {
-                    let ok = self.with_cfg(|c| {
-                        if c.scenes.len() <= 1 {
-                            return false;
-                        }
-                        let idx = c.scenes.iter().position(|s| s.id == c.active_scene).unwrap_or(0);
-                        c.scenes.remove(idx);
-                        c.active_scene = c.scenes[idx.saturating_sub(1).min(c.scenes.len() - 1)].id;
-                        true
-                    });
-                    if ok {
-                        self.shared.lock().transition = None;
-                        self.sync_sources();
-                    } else {
-                        self.toast("Debe quedar al menos una escena.", true);
-                    }
+                    act = Some((active, SceneAct::Delete));
                 }
-                if ui.button("Renombrar").on_hover_text("Renombrar").clicked() {
-                    let s = self.shared.lock();
-                    if let Some(sc) = s.cfg.active() {
-                        let d = Dialog::RenameScene { id: sc.id, name: sc.name.clone(), is_new: false };
-                        drop(s);
-                        self.dialog = Some(d);
-                    }
+                if ui.available_width() > 170.0 && ui.button("Renombrar").on_hover_text("También con doble clic").clicked() {
+                    act = Some((active, SceneAct::Rename));
                 }
                 if ui.button("⧉").on_hover_text("Duplicar").clicked() {
-                    self.with_cfg(|c| {
-                        if let Some(sc) = c.active().cloned() {
-                            let mut copy = sc.clone();
-                            copy.id = new_id();
-                            copy.name = format!("{} (copia)", sc.name);
-                            for it in &mut copy.items {
-                                it.id = new_id();
-                            }
-                            let idx = c.scenes.iter().position(|s| s.id == sc.id).unwrap_or(0);
-                            c.scenes.insert(idx + 1, copy);
-                        }
-                    });
-                    self.sync_sources();
+                    act = Some((active, SceneAct::Duplicate));
                 }
-                if ui.button("▲").clicked() {
-                    self.with_cfg(|c| move_scene(c, -1));
+                if ui.button("▲").on_hover_text("Subir").clicked() {
+                    act = Some((active, SceneAct::Up));
                 }
-                if ui.button("▼").clicked() {
-                    self.with_cfg(|c| move_scene(c, 1));
+                if ui.button("▼").on_hover_text("Bajar").clicked() {
+                    act = Some((active, SceneAct::Down));
                 }
             });
         });
+        if let Some((id, a)) = act {
+            self.scene_act(id, a);
+        }
+    }
+
+    /// (emitiendo, grabando), para las pruebas.
+    pub fn active_outputs(&self) -> (bool, bool) {
+        (self.outputs.is_active(Kind::Stream), self.outputs.is_active(Kind::Record))
+    }
+
+    pub fn stop_stream(&mut self) {
+        self.outputs.stop(Kind::Stream);
+    }
+
+    /// Solo para las capturas de prueba (`MCS_SHOT_ABRIR`): deja abierta una parte de la interfaz.
+    pub fn open_for_shot(&mut self, what: &str) {
+        self.dialog = None;
+        self.layout_open = what == "distribucion";
+        self.focus_mode = what == "enfoque";
+        if what == "ajustes" {
+            let s = self.shared.lock().cfg.settings.clone();
+            self.dialog = Some(Dialog::Settings(Box::new(s)));
+        }
+    }
+
+    fn scene_act(&mut self, id: u64, act: SceneAct) {
+        match act {
+            SceneAct::Rename => {
+                let name = self.shared.lock().cfg.scenes.iter().find(|s| s.id == id).map(|s| s.name.clone());
+                if let Some(name) = name {
+                    self.dialog = Some(Dialog::RenameScene { id, name, is_new: false });
+                }
+            }
+            SceneAct::Duplicate => {
+                self.with_cfg(|c| {
+                    let Some(idx) = c.scenes.iter().position(|s| s.id == id) else { return };
+                    let mut copy = c.scenes[idx].clone();
+                    copy.id = new_id();
+                    copy.name = format!("{} (copia)", copy.name);
+                    for it in &mut copy.items {
+                        let old = std::mem::replace(&mut it.id, new_id());
+                        if let Some(f) = c.audio.media.get(&old).copied() {
+                            c.audio.media.insert(it.id, f);
+                        }
+                    }
+                    c.scenes.insert(idx + 1, copy);
+                });
+                self.sync_sources();
+            }
+            SceneAct::Up => self.with_cfg(|c| move_scene(c, id, -1)),
+            SceneAct::Down => self.with_cfg(|c| move_scene(c, id, 1)),
+            SceneAct::Delete => {
+                let ok = self.with_cfg(|c| {
+                    let Some(idx) = c.scenes.iter().position(|s| s.id == id) else { return true };
+                    if c.scenes.len() <= 1 {
+                        return false;
+                    }
+                    c.scenes.remove(idx);
+                    if c.active_scene == id {
+                        c.active_scene = c.scenes[idx.saturating_sub(1).min(c.scenes.len() - 1)].id;
+                    }
+                    true
+                });
+                if ok {
+                    self.shared.lock().transition = None;
+                    self.sync_sources();
+                    self.toast("Escena eliminada (Ctrl+Z para recuperarla).", false);
+                } else {
+                    self.toast("Debe quedar al menos una escena.", true);
+                }
+            }
+        }
+    }
+
+    /// Escenas que no son la activa (para copiar fuentes a ellas).
+    fn other_scenes(&self) -> Vec<(u64, String)> {
+        let s = self.shared.lock();
+        s.cfg.scenes.iter().filter(|x| x.id != s.cfg.active_scene).map(|x| (x.id, x.name.clone())).collect()
     }
 
     fn sources_dock(&mut self, ui: &mut egui::Ui) {
@@ -1515,7 +1823,8 @@ impl App {
         };
         let mut toggle_vis = None;
         let mut toggle_lock = None;
-        let mut restart = None;
+        let mut act = None;
+        let others = self.other_scenes();
         egui::ScrollArea::vertical().id_salt("sources").max_height(ui.available_height() - 34.0).show(ui, |ui| {
             if items.is_empty() {
                 ui.label(egui::RichText::new("Sin fuentes. Pulsa + para añadir.").color(MUTED));
@@ -1533,27 +1842,32 @@ impl App {
                     if !it.visible {
                         rt = rt.color(MUTED).strikethrough();
                     }
-                    // nombre a la izquierda; los dos botones con ancho fijo a la derecha
-                    let w = ui.available_width() - 2.0 * 52.0 - 2.0 * ui.spacing().item_spacing.x;
-                    let r = ui.add_sized([w.max(40.0), 22.0], egui::Button::selectable(self.selected == Some(it.id), rt).wrap_mode(egui::TextWrapMode::Truncate));
+                    // nombre a la izquierda; los dos iconos con ancho fijo a la derecha
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let w = ui.available_width() - 2.0 * 24.0 - 2.0 * ui.spacing().item_spacing.x;
+                    let r = ui.add_sized([w.max(40.0), 22.0], egui::Button::selectable(self.selected == Some(it.id), rt).wrap_mode(egui::TextWrapMode::Truncate).right_text(""));
                     if r.clicked() {
                         self.selected = Some(it.id);
                     }
                     if r.double_clicked() {
                         self.open_properties(it.id);
                     }
-                    if let Some(e) = &err {
-                        r.on_hover_text(format!("{e}\n(clic derecho → reintentar)")).context_menu(|ui| {
-                            if ui.button("Reintentar captura").clicked() {
-                                restart = Some(it.id);
-                                ui.close();
-                            }
-                        });
+                    let r = match &err {
+                        Some(e) => r.on_hover_text(format!("{e}\n(clic derecho → reintentar)")),
+                        None => r,
+                    };
+                    if r.secondary_clicked() {
+                        self.selected = Some(it.id);
                     }
-                    if ui.add_sized([52.0, 22.0], egui::Button::new(if it.visible { "Ver" } else { "Oculto" }).small()).on_hover_text("Mostrar/ocultar").clicked() {
+                    r.context_menu(|ui| {
+                        if let Some(a) = Self::item_menu(ui, it, &others, err.is_some()) {
+                            act = Some((it.id, a));
+                        }
+                    });
+                    if icon_button(ui, Icon::Eye, it.visible, if it.visible { "Visible: clic para ocultar" } else { "Oculta: clic para mostrar" }) {
                         toggle_vis = Some(it.id);
                     }
-                    if ui.add_sized([52.0, 22.0], egui::Button::new(if it.locked { "Fijo" } else { "Libre" }).small()).on_hover_text("Bloquear").clicked() {
+                    if icon_button(ui, Icon::Lock, it.locked, if it.locked { "Bloqueada: clic para poder moverla" } else { "Libre: clic para que no se mueva sin querer" }) {
                         toggle_lock = Some(it.id);
                     }
                 });
@@ -1565,8 +1879,8 @@ impl App {
         if let Some(id) = toggle_lock {
             self.with_cfg(|c| item_mut(c, id, |i| i.locked = !i.locked));
         }
-        if let Some(id) = restart {
-            self.sources.lock().restart(id);
+        if let Some((id, a)) = act {
+            self.item_act(id, a);
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.horizontal(|ui| {
@@ -1577,9 +1891,10 @@ impl App {
                 if ui.add_enabled(sel.is_some(), egui::Button::new("−")).on_hover_text("Eliminar fuente").clicked()
                     && let Some(id) = sel
                 {
-                    self.remove_item(id);
+                    self.item_act(id, ItemAct::Delete);
                 }
-                if ui.add_enabled(sel.is_some(), egui::Button::new("Propiedades")).on_hover_text("Propiedades").clicked()
+                if ui.available_width() > 190.0
+                    && ui.add_enabled(sel.is_some(), egui::Button::new("Propiedades")).on_hover_text("También con doble clic").clicked()
                     && let Some(id) = sel
                 {
                     self.open_properties(id);
@@ -1596,6 +1911,128 @@ impl App {
                 }
             });
         });
+    }
+
+    pub fn undo_step(&mut self, redo: bool) {
+        let ok = self.undo.step(&mut self.shared.lock().cfg, redo);
+        if !ok {
+            self.toast(if redo { "Nada que rehacer." } else { "Nada que deshacer." }, false);
+            return;
+        }
+        {
+            let mut s = self.shared.lock();
+            s.transition = None;
+            if let Some(id) = self.selected
+                && !s.cfg.active().is_some_and(|sc| sc.items.iter().any(|i| i.id == id))
+            {
+                self.selected = None;
+            }
+        }
+        self.drag = None;
+        self.mark_dirty();
+        self.sync_sources();
+        self.sync_audio();
+        self.toast(if redo { "Rehecho." } else { "Deshecho (Ctrl+Y para rehacer)." }, false);
+    }
+
+    /// Menú de una fuente (clic derecho en la lista o en la vista previa).
+    fn item_menu(ui: &mut egui::Ui, it: &Item, scenes: &[(u64, String)], failed: bool) -> Option<ItemAct> {
+        let mut act = None;
+        let mut b = |ui: &mut egui::Ui, t: &str, a: ItemAct| {
+            if ui.button(t).clicked() {
+                act = Some(a);
+                ui.close();
+            }
+        };
+        ui.set_min_width(190.0);
+        ui.label(egui::RichText::new(&it.name).size(11.0).color(MUTED));
+        b(ui, "Propiedades", ItemAct::Props);
+        if failed {
+            b(ui, "Reintentar captura", ItemAct::Restart);
+        }
+        ui.separator();
+        b(ui, "Duplicar   (Ctrl+D)", ItemAct::Duplicate);
+        if !scenes.is_empty() {
+            ui.menu_button("Copiar a otra escena", |ui| {
+                for (id, name) in scenes {
+                    b(ui, name, ItemAct::CopyTo(*id));
+                }
+            });
+        }
+        ui.separator();
+        b(ui, "Ajustar a la pantalla", ItemAct::Fit(false));
+        b(ui, "Estirar a la pantalla", ItemAct::Fit(true));
+        b(ui, "Centrar", ItemAct::Center);
+        b(ui, "Voltear", ItemAct::Flip);
+        ui.separator();
+        b(ui, "Traer adelante", ItemAct::Move(1));
+        b(ui, "Enviar atrás", ItemAct::Move(-1));
+        b(ui, if it.visible { "Ocultar" } else { "Mostrar" }, ItemAct::Vis);
+        b(ui, if it.locked { "Desbloquear" } else { "Bloquear" }, ItemAct::Lock);
+        ui.separator();
+        b(ui, "Eliminar   (Supr)", ItemAct::Delete);
+        act
+    }
+
+    fn item_act(&mut self, id: u64, act: ItemAct) {
+        self.selected = Some(id);
+        match act {
+            ItemAct::Props => self.open_properties(id),
+            ItemAct::Duplicate => self.copy_item(id, None),
+            ItemAct::CopyTo(scene) => self.copy_item(id, Some(scene)),
+            ItemAct::Fit(stretch) => self.fit_selected(stretch),
+            ItemAct::Center => self.with_cfg(|c| {
+                let (cw, ch) = (c.settings.width as f32, c.settings.height as f32);
+                item_mut(c, id, |i| (i.x, i.y) = (((cw - i.w) / 2.0).round(), ((ch - i.h) / 2.0).round()));
+            }),
+            ItemAct::Flip => self.with_cfg(|c| {
+                item_mut(c, id, |i| i.flip_h = !i.flip_h);
+            }),
+            ItemAct::Vis => self.with_cfg(|c| {
+                item_mut(c, id, |i| i.visible = !i.visible);
+            }),
+            ItemAct::Lock => self.with_cfg(|c| {
+                item_mut(c, id, |i| i.locked = !i.locked);
+            }),
+            ItemAct::Move(d) => self.move_selected(d),
+            ItemAct::Restart => self.sources.lock().restart(id),
+            ItemAct::Delete => {
+                self.remove_item(id);
+                self.toast("Fuente eliminada (Ctrl+Z para recuperarla).", false);
+            }
+        }
+    }
+
+    /// Copia una fuente a su lado (`scene` = None) o a otra escena, con su volumen.
+    fn copy_item(&mut self, id: u64, scene: Option<u64>) {
+        let new = self.with_cfg(|c| {
+            let mut it = c.active()?.items.iter().find(|i| i.id == id)?.clone();
+            it.id = new_id();
+            let new = it.id;
+            let to = match scene {
+                Some(s) => c.scenes.iter_mut().find(|x| x.id == s)?,
+                None => {
+                    it.name = format!("{} (copia)", it.name);
+                    if it.w > 0.0 {
+                        (it.x, it.y) = (it.x + 30.0, it.y + 30.0);
+                    }
+                    c.active_mut()?
+                }
+            };
+            to.items.push(it);
+            if let Some(f) = c.audio.media.get(&id).copied() {
+                c.audio.media.insert(new, f);
+            }
+            Some(new)
+        });
+        if let Some(n) = new {
+            self.sync_sources();
+            self.sync_audio();
+            match scene {
+                None => self.selected = Some(n),
+                Some(_) => self.toast("Copiada a la otra escena.", false),
+            }
+        }
     }
 
     fn move_selected(&mut self, dir: i32) {
@@ -2089,7 +2526,7 @@ impl App {
                 let mut next: Option<AddStep> = None;
                 let mut add: Option<(String, SourceKind)> = None;
                 let mut open_props = false;
-                egui::Window::new("Añadir fuente").open(&mut open).collapsible(false).default_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| match step {
+                dialog_window(ctx, "Añadir fuente", 520.0, 260.0).open(&mut open).show(ctx, |ui| match step {
                     AddStep::Pick => {
                         ui.label("¿Qué quieres añadir a la escena?");
                         ui.add_space(8.0);
@@ -2225,7 +2662,7 @@ impl App {
                 let id = *id;
                 let before = kind.clone();
                 let mut apply = false;
-                egui::Window::new("Propiedades").open(&mut open).collapsible(false).default_width(460.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Propiedades", 460.0, 330.0).open(&mut open).show(ctx, |ui| {
                     egui::Grid::new("props").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                         ui.label("Nombre");
                         ui.text_edit_singleline(name);
@@ -2377,7 +2814,7 @@ impl App {
                 let mut save = false;
                 let mut delete = false;
                 let output = matches!(src.kind, AudioKind::Output { .. });
-                egui::Window::new(if *is_new { "Añadir audio" } else { "Fuente de audio" }).open(&mut open).collapsible(false).default_width(440.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, if *is_new { "Añadir audio" } else { "Fuente de audio" }, 440.0, 250.0).open(&mut open).show(ctx, |ui| {
                     egui::Grid::new("aud").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                         ui.label("Nombre");
                         ui.text_edit_singleline(&mut src.name);
@@ -2462,7 +2899,7 @@ impl App {
                     Arc::new(move || c.request_repaint())
                 };
                 let mut chat_changed = false;
-                egui::Window::new("Plataformas").open(&mut open).collapsible(false).default_width(640.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Plataformas", 640.0, 560.0).open(&mut open).show(ctx, |ui| {
                     ui.label(egui::RichText::new("Todo en un sitio: marca dónde emitir y pon tu canal para el chat. En Twitch y Kick basta con conectar la cuenta: la clave se pone sola.").color(MUTED).size(11.5));
                     if live {
                         ui.colored_label(Color32::from_rgb(245, 166, 35), "Estás en directo: los cambios de emisión se aplican la próxima vez que inicies.");
@@ -2607,7 +3044,7 @@ impl App {
                 let mut save = false;
                 let busy = !self.outputs.sessions.is_empty();
                 let encoders = self.encoders.clone();
-                egui::Window::new("Ajustes").open(&mut open).collapsible(false).default_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Ajustes", 520.0, 640.0).open(&mut open).show(ctx, |ui| {
                     if busy {
                         ui.colored_label(Color32::from_rgb(245, 166, 35), "Hay una salida activa: detenla para cambiar resolución o FPS.");
                     }
@@ -2683,6 +3120,9 @@ impl App {
                             ui.radio_value(&mut s.record_mkv, false, "MP4");
                         });
                         ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut s.record_with_stream, "Grabar siempre que emita").on_hover_text("La grabación empieza y termina con el directo.");
+                        ui.end_row();
                         section(ui, "Avanzado");
                         ui.label("Micrófono silenciado");
                         ui.checkbox(&mut s.mute_warning, "Avisar en grande y en la barra de tareas").on_hover_text("Muestra un aviso sobre la vista previa y un icono en la barra de tareas mientras un micrófono esté silenciado. No sale en la emisión.");
@@ -2723,7 +3163,14 @@ impl App {
                     }
                 });
                 if save {
-                    let new = (**s).clone();
+                    let mut new = (**s).clone();
+                    {
+                        // estos se cambian en sus paneles con el diálogo abierto
+                        let g = self.shared.lock();
+                        let cur = &g.cfg.settings;
+                        (new.transition, new.transition_ms, new.stinger_point_ms, new.preview_fps) = (cur.transition, cur.transition_ms, cur.stinger_point_ms, cur.preview_fps);
+                        new.stinger_path = cur.stinger_path.clone();
+                    }
                     let fps_changed = self.shared.lock().cfg.settings.fps != new.fps;
                     self.with_cfg(|c| c.settings = new);
                     if fps_changed {
@@ -2737,7 +3184,7 @@ impl App {
             }
             Dialog::Casterlabs(c) => {
                 let mut save = false;
-                egui::Window::new("Casterlabs").open(&mut open).collapsible(false).default_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Casterlabs", 520.0, 330.0).open(&mut open).show(ctx, |ui| {
                     ui.label(egui::RichText::new("Copia cada URL desde Casterlabs Caffeinated → Docks y pégala aquí. Caffeinated debe estar abierto en este PC.").color(MUTED));
                     ui.add_space(6.0);
                     egui::Grid::new("cl").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -2796,7 +3243,7 @@ impl App {
                     st.analyzed = Some((st.coll, st.prof));
                     st.result = Some(crate::obsimport::import(&st.inst, st.coll, (!st.inst.profiles.is_empty()).then_some(st.prof)));
                 }
-                egui::Window::new("Importar de OBS Studio").open(&mut open).collapsible(false).default_width(600.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Importar de OBS Studio", 600.0, 480.0).open(&mut open).show(ctx, |ui| {
                     if st.inst.collections.is_empty() {
                         ui.label("No se encontró OBS Studio en este PC. Puedes elegir una colección exportada (OBS → Colección de escenas → Exportar).");
                     }
@@ -2874,7 +3321,7 @@ impl App {
             }
             Dialog::RenameScene { id, name, is_new } => {
                 let mut ok = false;
-                egui::Window::new(if *is_new { "Nueva escena" } else { "Renombrar escena" }).open(&mut open).collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, if *is_new { "Nueva escena" } else { "Renombrar escena" }, 340.0, 120.0).open(&mut open).show(ctx, |ui| {
                     let r = ui.text_edit_singleline(name);
                     r.request_focus();
                     if ui.button("Aceptar").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -2900,7 +3347,7 @@ impl App {
                 }
             }
             Dialog::ConfirmStop => {
-                egui::Window::new("Detener transmisión").collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Detener transmisión", 340.0, 120.0).resizable(false).show(ctx, |ui| {
                     ui.label("¿Terminar el directo en todas las plataformas?");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -2915,7 +3362,7 @@ impl App {
                 });
             }
             Dialog::ConfirmExit => {
-                egui::Window::new("Cerrar MultiCast").collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Cerrar MultiCast", 340.0, 120.0).resizable(false).show(ctx, |ui| {
                     ui.label("Hay una emisión o grabación activa. Al cerrar se detienen y la grabación se guarda.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -2936,7 +3383,7 @@ impl App {
                 let busy = !self.outputs.sessions.is_empty();
                 let mut gen_pkg = false;
                 let mut action: Option<u8> = None;
-                egui::Window::new("Acerca de MultiCast Studio").open(&mut open).collapsible(false).default_width(620.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).constrain(true).show(ctx, |ui| {
+                dialog_window(ctx, "Acerca de MultiCast Studio", 620.0, 500.0).open(&mut open).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("MultiCast Studio {}", crate::update::CURRENT)).size(16.0).strong());
                         ui.label(egui::RichText::new("BETA CERRADA").color(Color32::from_rgb(245, 166, 35)).strong());
@@ -3202,9 +3649,12 @@ impl App {
                     let c = hr.center();
                     let line = if horizontal { [Pos2::new(c.x, hr.min.y + 8.0), Pos2::new(c.x, hr.max.y - 8.0)] } else { [Pos2::new(hr.min.x + 8.0, c.y), Pos2::new(hr.max.x - 8.0, c.y)] };
                     ui.painter().line_segment(line, Stroke::new(1.0, if hot { ACCENT } else { Color32::from_gray(45) }));
-                    if resp.dragged() {
-                        let d = resp.drag_delta();
-                        drag = Some((i, if horizontal { d.x } else { d.y }));
+                    if resp.dragged()
+                        && let Some(p) = resp.interact_pointer_pos()
+                    {
+                        // el divisor va donde está el ratón (sumar desplazamientos lo dejaba atrás
+                        // al llegar a un tope)
+                        drag = Some((i, if horizontal { p.x - c.x } else { p.y - c.y }));
                     }
                     pos += GAP;
                 }
@@ -3217,7 +3667,7 @@ impl App {
             body(ui, self);
         }
         if let Some((i, delta)) = drag
-            && delta != 0.0
+            && delta.abs() > 0.5
         {
             let (a, b) = (docks[i].id, docks[i + 1].id);
             let dw = delta / span * total_w;
@@ -3226,7 +3676,7 @@ impl App {
             let l = &mut s.cfg.layout.docks;
             let wa = l.iter().find(|d| d.id == a).map(|d| d.weight).unwrap_or(0.2);
             let wb = l.iter().find(|d| d.id == b).map(|d| d.weight).unwrap_or(0.2);
-            let dw = dw.clamp(floor - wa, wb - floor);
+            let Some(dw) = clamp_split(dw, wa, wb, floor) else { return };
             for d in l.iter_mut() {
                 if d.id == a {
                     d.weight = wa + dw;
@@ -3460,6 +3910,22 @@ impl App {
                             changed = true;
                         }
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("Letra");
+                        let mut t = shared.lock().cfg.chat_text;
+                        let before = t;
+                        if ui.button("A−").clicked() {
+                            t -= 1.0;
+                        }
+                        ui.label(format!("{t:.0}"));
+                        if ui.button("A+").clicked() {
+                            t += 1.0;
+                        }
+                        if t != before {
+                            shared.lock().cfg.chat_text = t.clamp(10.0, 24.0);
+                            changed = true;
+                        }
+                    });
                     ui.separator();
                     if ui.button("Vaciar el chat").clicked() {
                         clear = true;
@@ -3485,7 +3951,10 @@ impl App {
             });
             return;
         }
-        let show_emotes = self.shared.lock().cfg.chat_emotes;
+        let (show_emotes, font) = {
+            let s = self.shared.lock();
+            (s.cfg.chat_emotes, s.cfg.chat_text)
+        };
         crate::emotes::ENABLED.store(show_emotes, std::sync::atomic::Ordering::Relaxed);
         let Some(chat) = &self.chat else { return };
         let cache = &mut self.emote_cache;
@@ -3493,17 +3962,23 @@ impl App {
         {
             let st = chat.state.lock();
             if self.chat_view.0 != st.version || self.chat_view.1.is_empty() != st.msgs.is_empty() {
-                self.chat_view = (st.version, Arc::new(st.msgs.iter().cloned().collect()));
+                let new: Vec<_> = st.msgs.iter().cloned().collect();
+                let ids: std::collections::HashSet<usize> = new.iter().map(|m| Arc::as_ptr(m) as usize).collect();
+                self.chat_rows.h.retain(|k, _| ids.contains(k));
+                self.chat_view = (st.version, new);
             }
         }
-        let msgs = self.chat_view.1.clone();
+        let msgs = &self.chat_view.1;
+        let rows = &mut self.chat_rows;
         egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).max_height((ui.available_height() - 34.0).max(40.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            for m in msgs.iter() {
-                ui.horizontal_wrapped(|ui| {
+            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(font));
+            rows.set_key(ui.available_width(), font, show_emotes);
+            for m in msgs {
+                rows.row(ui, Arc::as_ptr(m) as usize, |ui| { ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     platform_badge(ui, m.platform, true);
-                    let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
+                    let col = m.color.map(readable).unwrap_or(ACCENT);
                     ui.label(egui::RichText::new(&m.user).strong().color(col));
                     if !show_emotes || m.parts.is_empty() {
                         ui.label(&m.text);
@@ -3519,7 +3994,7 @@ impl App {
                                 crate::emotes::Part::Emote { name, url } => match cache.get(ui.ctx(), url) {
                                     crate::emotes::Img::Ready(tex) => {
                                         let [w, h] = tex.resolution();
-                                        let hh = 24.0;
+                                        let hh = font * 1.8;
                                         let size = egui::vec2(w as f32 * hh / h.max(1) as f32, hh);
                                         ui.add(egui::Image::new((tex.id(), size))).on_hover_text(name.as_str());
                                     }
@@ -3530,7 +4005,7 @@ impl App {
                             }
                         }
                     }
-                });
+                }); });
             }
         });
         self.chat_send_bar(ui);
@@ -3580,7 +4055,8 @@ impl App {
             send |= ui.add_enabled(!logged.is_empty() && !self.chat_input.trim().is_empty(), egui::Button::new("Enviar")).clicked();
         });
         // pruebas: MCS_AUTOENVIO=s envía «prueba N» cada 3 s a partir de s segundos (5 veces)
-        if let Some(start) = std::env::var("MCS_AUTOENVIO").ok().and_then(|v| v.parse::<f32>().ok()) {
+        static AUTO: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("MCS_AUTOENVIO").ok()?.parse().ok());
+        if let Some(start) = *AUTO {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
             let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
@@ -3703,9 +4179,14 @@ impl App {
             return;
         }
         let mut glowing = false;
+        let rows = &mut self.ev_rows;
+        if rows.h.len() > 600 {
+            rows.h.clear();
+        }
         egui::ScrollArea::vertical().id_salt("events_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for e in &list {
+            rows.set_key(ui.available_width(), 0.0, false);
+            for e in &list { rows.row(ui, e.born, |ui| {
                 let [r, g, b] = e.kind.color();
                 let kc = Color32::from_rgb(r, g, b);
                 // recién llegado: brilla unos segundos
@@ -3746,7 +4227,7 @@ impl App {
                 // franja del color del tipo a la izquierda
                 let st = egui::Rect::from_min_size(resp.rect.min + Vec2::new(1.0, 6.0), Vec2::new(3.0, resp.rect.height() - 12.0));
                 ui.painter().rect_filled(st, CornerRadius::same(2), kc);
-            }
+            }); }
         });
         if glowing {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -3795,7 +4276,10 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Tamaño de la interfaz");
-                changed |= ui.add(egui::Slider::new(&mut l.ui_scale, 0.7..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).changed();
+                if let Some(v) = scale_control(ui, l.ui_scale, &mut self.scale_edit) {
+                    l.ui_scale = v;
+                    changed = true;
+                }
             });
             ui.horizontal(|ui| {
                 if ui.button("Restablecer").clicked() {
@@ -3938,6 +4422,13 @@ impl eframe::App for App {
         }
         // fin de sesiones de salida
         for e in self.outputs.poll_ended() {
+            // la grabación que empezó con la emisión termina con ella (si la emisión se cayó, no:
+            // así no se pierde el resto)
+            if e.kind == Kind::Record {
+                self.auto_rec = false;
+            } else if e.expected && self.auto_rec {
+                self.outputs.stop(Kind::Record);
+            }
             let name = if e.kind == Kind::Stream { "La transmisión" } else { "La grabación" };
             if e.expected && e.kind == Kind::Record {
                 // no se da por guardada hasta comprobar que FFmpeg cerró bien y el archivo tiene datos
@@ -3995,14 +4486,29 @@ impl eframe::App for App {
 
         let layout = self.shared.lock().cfg.layout.clone();
         self.dock_rects.clear();
-        if (ctx.zoom_factor() - layout.ui_scale).abs() > 0.001 {
+        let z = ctx.zoom_factor();
+        if (self.zoom.0 - layout.ui_scale).abs() > 0.001 {
+            self.zoom.0 = layout.ui_scale;
             ctx.set_zoom_factor(layout.ui_scale);
+        } else if (self.zoom.1 - z).abs() > 0.001 && (z - self.zoom.0).abs() > 0.001 {
+            // Ctrl + / Ctrl − / Ctrl 0 (los trae egui): se guarda como tamaño de la interfaz
+            let n = z.clamp(0.7, 1.5);
+            self.with_cfg(|c| c.layout.ui_scale = n);
+            self.zoom.0 = n;
+            if n != z {
+                ctx.set_zoom_factor(n);
+            }
+        }
+        self.zoom.1 = z;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.focus_mode = !self.focus_mode;
         }
         egui::Panel::top("top").exact_size(40.0).show(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("top_scroll").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.top_bar(ui));
         });
         egui::Panel::bottom("status").exact_size(24.0).show(ui, |ui| self.status_bar(ui));
-        let in_area = |a: DockArea| -> Vec<DockPlace> { layout.docks.iter().filter(|d| d.area == a).copied().collect() };
+        let focus = self.focus_mode && !self.layout_open;
+        let in_area = |a: DockArea| -> Vec<DockPlace> { layout.docks.iter().filter(|d| d.area == a && !focus).copied().collect() };
         let (bottom, left, right) = (in_area(DockArea::Bottom), in_area(DockArea::Left), in_area(DockArea::Right));
         // límites para que nada se rompa en pantallas pequeñas
         let screen = ui.max_rect();
@@ -4064,10 +4570,26 @@ impl eframe::App for App {
             && Instant::now() >= t
         {
             self.save_due = None;
-            let res = self.shared.lock().cfg.save();
-            if let Err(e) = res {
-                self.toast(format!("No se pudo guardar la configuración: {e}"), true);
-            }
+            // la copia se escribe en otro hilo: cifrar y escribir con el cerrojo tomado paraba al
+            // compositor (un tirón en el directo con cada cambio)
+            let cfg = {
+                let s = self.shared.lock();
+                self.undo.commit(&s.cfg);
+                s.cfg.clone()
+            };
+            let (turn, err) = (Config::save_turn(), self.save_err.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = cfg.save_as(turn) {
+                    *err.lock() = Some(e.to_string());
+                }
+            });
+        } else if self.save_due.is_some() {
+            // con la vista previa apagada nadie más pediría otro fotograma
+            ctx.request_repaint_after(Duration::from_millis(550));
+        }
+        let failed = self.save_err.lock().take();
+        if let Some(e) = failed {
+            self.toast(format!("No se pudo guardar la configuración: {e}"), true);
         }
         if let Some(mut st) = self.selftest.take() {
             let done = st.tick(self, &ctx);
@@ -4079,7 +4601,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.outputs.stop_all();
-        let _ = self.shared.lock().cfg.save();
+        let cfg = self.shared.lock().cfg.clone();
+        let _ = cfg.save();
         // esperar a que FFmpeg cierre la grabación (hasta 12 s; a los 10 se fuerza su cierre)
         let t = Instant::now();
         while !self.outputs.sessions.is_empty() && t.elapsed() < Duration::from_secs(12) {
@@ -4106,8 +4629,8 @@ pub fn item_mut(c: &mut Config, id: u64, f: impl FnOnce(&mut Item)) {
     }
 }
 
-fn move_scene(c: &mut Config, dir: i32) {
-    if let Some(i) = c.scenes.iter().position(|s| s.id == c.active_scene) {
+fn move_scene(c: &mut Config, id: u64, dir: i32) {
+    if let Some(i) = c.scenes.iter().position(|s| s.id == id) {
         let j = i as i32 + dir;
         if j >= 0 && (j as usize) < c.scenes.len() {
             c.scenes.swap(i, j as usize);
@@ -4189,6 +4712,55 @@ fn text_editor(ui: &mut egui::Ui, st: &mut TextStyle) {
         ui.radio_value(&mut st.align, TextAlign::Right, "Der.");
     });
     ui.end_row();
+}
+
+/// Aclara los colores de nombre demasiado oscuros para leerse sobre el fondo (hay quien elige negro).
+fn readable([r, g, b]: [u8; 3]) -> Color32 {
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    const MIN: f32 = 115.0;
+    let k = if lum < MIN { (MIN - lum) / (255.0 - lum) } else { 0.0 };
+    let f = |c: u8| (c as f32 + (255.0 - c as f32) * k) as u8;
+    Color32::from_rgb(f(r), f(g), f(b))
+}
+
+/// Barra del tamaño de la interfaz: [−] barra [+] 100 %. Devuelve el tamaño nuevo solo al SOLTAR:
+/// si se aplicara mientras se arrastra, la propia barra se movería y crecería bajo el ratón y no
+/// habría forma de acertar. `edit` guarda el valor elegido hasta entonces.
+fn scale_control(ui: &mut egui::Ui, scale: f32, edit: &mut Option<f32>) -> Option<f32> {
+    let mut v = edit.unwrap_or(scale);
+    if ui.button("−").on_hover_text("Más pequeño (Ctrl −)").clicked() {
+        *edit = Some(((v - 0.05) * 20.0).round() / 20.0);
+    }
+    if ui.add(egui::Slider::new(&mut v, 0.7..=1.5).step_by(0.05).show_value(false)).changed() {
+        *edit = Some(v);
+    }
+    if ui.button("+").on_hover_text("Más grande (Ctrl +)").clicked() {
+        *edit = Some(((v + 0.05) * 20.0).round() / 20.0);
+    }
+    ui.add_sized([44.0, 18.0], egui::Label::new(format!("{:.0} %", edit.unwrap_or(scale) * 100.0)));
+    if (scale - 1.0).abs() > 0.001 && ui.button("100 %").clicked() {
+        *edit = Some(1.0);
+    }
+    if ui.input(|i| i.pointer.any_down()) {
+        return None;
+    }
+    edit.take().map(|v| v.clamp(0.7, 1.5))
+}
+
+/// Cuánto se puede mover un divisor sin dejar ningún panel por debajo de `floor`. Con poco sitio
+/// los topes se cruzan (`clamp` cerraba la app): None = no hay nada que mover.
+fn clamp_split(dw: f32, wa: f32, wb: f32, floor: f32) -> Option<f32> {
+    let (lo, hi) = (floor - wa, wb - floor);
+    (lo < hi).then(|| dw.clamp(lo, hi))
+}
+
+/// Ventana de diálogo que nace centrada (`w`×`h` aproximado) y después NO se mueve sola: crece
+/// hacia abajo y a la derecha. Centrada por el medio se desplazaba cada vez que cambiaba su
+/// contenido, y las barras deslizantes se escapaban del ratón al arrastrarlas.
+fn dialog_window(ctx: &egui::Context, title: &'static str, w: f32, h: f32) -> egui::Window<'static> {
+    let r = ctx.content_rect();
+    let pos = Pos2::new((r.center().x - w / 2.0).max(r.min.x + 8.0), (r.center().y - h / 2.0).max(r.min.y + 44.0));
+    egui::Window::new(title).collapsible(false).default_width(w).default_pos(pos).constrain(true)
 }
 
 fn dock_title(ui: &mut egui::Ui, t: &str) {
@@ -4544,5 +5116,98 @@ mod mute_icon_tests {
         if let Ok(p) = std::env::var("MCS_ICON_PNG") {
             image::save_buffer(p, &px, n as u32, n as u32, image::ColorType::Rgba8).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    /// Arrastrar la barra de tamaño: nada cambia hasta soltar y queda el valor bajo el ratón.
+    #[test]
+    fn scale_slider_applies_on_release() {
+        let ctx = egui::Context::default();
+        let (mut scale, mut edit) = (1.0f32, None);
+        let mut rect = egui::Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>, scale: &mut f32| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::Window::new("t").default_pos([200.0, 200.0]).show(ui.ctx(), |ui| {
+                    let r = ui.horizontal(|ui| {
+                        if let Some(v) = scale_control(ui, *scale, &mut edit) {
+                            *scale = v;
+                        }
+                    });
+                    rect = r.response.rect;
+                });
+            });
+            (rect, edit)
+        };
+        let press = |p, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..3 {
+            frame(vec![], &mut scale);
+        }
+        let (r, _) = frame(vec![], &mut scale);
+        let y = r.center().y;
+        let p0 = Pos2::new(r.min.x + 60.0, y);
+        frame(vec![egui::Event::PointerMoved(p0)], &mut scale);
+        frame(vec![press(p0, true)], &mut scale);
+        let mut last = None;
+        for i in 1..=10 {
+            let (rr, e) = frame(vec![egui::Event::PointerMoved(p0 + Vec2::new(i as f32 * 4.0, 0.0))], &mut scale);
+            assert_eq!(scale, 1.0, "cambió antes de soltar");
+            assert_eq!(rr.min, r.min, "la barra se movió");
+            assert!(e >= last, "el valor debe seguir al ratón: {e:?} < {last:?}");
+            last = e;
+        }
+        let want = last.expect("sin valor");
+        frame(vec![press(p0 + Vec2::new(40.0, 0.0), false)], &mut scale);
+        frame(vec![], &mut scale);
+        assert_eq!(scale, want);
+        assert!((scale - 1.0).abs() > 0.01);
+    }
+
+    #[test]
+    fn dark_names_are_readable() {
+        for c in [[0, 0, 0], [0, 0, 255], [90, 0, 0]] {
+            let k = readable(c);
+            assert!(0.299 * k.r() as f32 + 0.587 * k.g() as f32 + 0.114 * k.b() as f32 > 110.0);
+        }
+        assert_eq!(readable([255, 255, 0]), Color32::from_rgb(255, 255, 0));
+    }
+
+    #[test]
+    fn split_never_panics() {
+        assert_eq!(clamp_split(50.0, 100.0, 100.0, 80.0), Some(20.0));
+        assert_eq!(clamp_split(-50.0, 100.0, 100.0, 80.0), Some(-20.0));
+        assert_eq!(clamp_split(10.0, 60.0, 60.0, 80.0), None);
+    }
+
+    #[test]
+    fn undo_redo() {
+        let mut c = Config::default();
+        if c.scenes.is_empty() {
+            c.scenes.push(Scene { id: 1, name: "A".into(), items: vec![] });
+        }
+        c.active_scene = c.scenes[0].id;
+        let mut u = Undo::default();
+        u.commit(&c);
+        assert!(!u.step(&mut c, false));
+        c.scenes[0].name = "B".into();
+        u.commit(&c);
+        c.scenes[0].name = "C".into(); // sin cerrar aún: deshacer lo cierra antes
+        assert!(u.step(&mut c, false));
+        assert_eq!(c.scenes[0].name, "B");
+        assert!(u.step(&mut c, false));
+        assert_ne!(c.scenes[0].name, "B");
+        assert!(!u.step(&mut c, false));
+        assert!(u.step(&mut c, true) && u.step(&mut c, true));
+        assert_eq!(c.scenes[0].name, "C");
+        assert!(!u.step(&mut c, true));
+        // borrar la escena activa y deshacer: la activa siempre existe
+        c.scenes.push(Scene { id: 77, name: "N".into(), items: vec![] });
+        c.active_scene = 77;
+        assert!(u.step(&mut c, false));
+        assert!(c.scenes.iter().any(|s| s.id == c.active_scene));
     }
 }

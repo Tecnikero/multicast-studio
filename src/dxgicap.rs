@@ -296,7 +296,6 @@ fn prune(key: isize, hub: &Hub) -> bool {
 }
 
 fn hub_run(key: isize, hub: &Hub, fps: u32) {
-    let interval = Duration::from_micros(1_000_000 / fps.clamp(1, 120) as u64);
     let mut cursors: HashMap<isize, Option<CursorImg>> = HashMap::new();
     let mut scratch = Vec::new();
     let mut fails = 0;
@@ -323,10 +322,10 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
             }
         };
         let is_bgra = api.format() == DxgiDuplicationFormat::Bgra8;
-        let mut last = Instant::now() - interval;
+        let mut last = Instant::now() - Duration::from_secs(1);
         while prune(key, hub) {
             // limitar a los FPS del lienzo: DXGI acumula los cambios hasta el siguiente frame
-            let wait = interval.saturating_sub(last.elapsed());
+            let wait = crate::sources::capture_interval(fps).saturating_sub(last.elapsed());
             if !wait.is_zero() {
                 std::thread::sleep(wait);
             }
@@ -369,7 +368,8 @@ fn hub_run(key: isize, hub: &Hub, fps: u32) {
                         if !is_black(data) {
                             *sub.good.lock() = Instant::now();
                         }
-                        let mut px = data.to_vec();
+                        let mut px = crate::sources::take_buf(data.len());
+                        px.extend_from_slice(data);
                         crate::diag::since_bytes(crate::diag::Stage::CapCopia, t_copy, px.len());
                         let _cur = crate::diag::scope(crate::diag::Stage::CapCursor);
                         if cursor {

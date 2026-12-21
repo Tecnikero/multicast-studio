@@ -44,8 +44,15 @@ impl SelfTest {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             let secs: f32 = std::env::var("MCS_SHOT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15.0);
             let t = self.start.elapsed().as_secs_f32();
-            if self.step == 0 && t > secs {
-                let path = self.dir.join("ventana.png");
+            // MCS_SHOT_ABRIR=distribucion,ajustes,enfoque: una captura más de cada parte
+            let parts: Vec<String> = std::env::var("MCS_SHOT_ABRIR").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+            let i = (self.step / 2) as usize;
+            let secs = secs + i as f32 * 2.0;
+            if self.step % 2 == 1 && i < parts.len() && t > secs + 1.0 {
+                app.open_for_shot(&parts[i]);
+                self.step += 1;
+            } else if self.step % 2 == 0 && t > secs {
+                let path = self.dir.join(if i == 0 { "ventana.png".to_string() } else { format!("ventana-{}.png", parts[i - 1]) });
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                     let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
                     let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
@@ -53,8 +60,8 @@ impl SelfTest {
                         let _ = buf.save(&path);
                     }
                 })));
-                self.step = 1;
-            } else if self.step == 1 && t > secs + 2.0 {
+                self.step += 1;
+            } else if self.step % 2 == 1 && t > secs + 2.0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return true;
             }
@@ -62,6 +69,9 @@ impl SelfTest {
         }
         if std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("bench") {
             return self.tick_bench(app, ctx);
+        }
+        if std::env::var("MCS_SELFTEST_MODE").as_deref() == Ok("opciones") {
+            return self.tick_options(app, ctx);
         }
         let t = self.start.elapsed().as_secs_f32();
         ctx.request_repaint();
@@ -220,6 +230,64 @@ impl SelfTest {
                 d
             })
             .collect()
+    }
+
+    /// «Grabar siempre que emita» y deshacer el borrado de un vídeo (siempre a archivos).
+    fn tick_options(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let t = self.start.elapsed().as_secs_f32();
+        let feeds = |app: &App| app.source_debug().iter().filter(|(n, _)| n == "Vídeo de prueba").map(|(_, i)| i.clone()).collect::<Vec<_>>();
+        match self.step {
+            0 if t > 2.0 => {
+                let media = self.dir.join("prueba_440hz.ts");
+                let ok = crate::libav::write_test_clip(&media, 6).map_err(|e| e.to_string());
+                let t0 = Instant::now();
+                self.media = Some(app.add_item("Vídeo de prueba".into(), SourceKind::Media { path: media, looped: true }));
+                self.log(format!("vídeo {ok:?}, añadido en {:.1} ms", t0.elapsed().as_secs_f32() * 1000.0));
+                let d = self.file_destinations();
+                let mut s = app_shared(app).lock();
+                s.cfg.settings.record_path = self.dir.clone();
+                s.cfg.settings.record_with_stream = true;
+                s.cfg.destinations = d;
+                self.step = 1;
+            }
+            1 if t > 5.0 => {
+                self.log(format!("vídeo antes: {:?}", feeds(app)));
+                app.start_output(Kind::Stream);
+                self.log(format!("al emitir: (emite, graba) = {:?}", app.active_outputs()));
+                if let Some(id) = self.media {
+                    app.remove_item(id);
+                }
+                self.step = 2;
+            }
+            2 if t > 7.0 => {
+                self.log(format!("vídeo borrado: {:?}", feeds(app)));
+                app.undo_step(false);
+                self.step = 3;
+            }
+            3 if t > 10.0 => {
+                self.log(format!("vídeo tras deshacer: {:?}", feeds(app)));
+                for (n, db, e) in app.mixer.debug_levels() {
+                    self.log(format!("audio {n}: {db:.1} dBFS {}", e.unwrap_or_default()));
+                }
+                app.stop_stream();
+                self.step = 4;
+            }
+            4 if t > 14.0 => {
+                self.log(format!("al parar: (emite, graba) = {:?}", app.active_outputs()));
+                for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                    if let Ok(m) = e.metadata()
+                        && m.is_file()
+                    {
+                        self.log(format!("archivo {} {} bytes", e.file_name().to_string_lossy(), m.len()));
+                    }
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     fn report(&self, app: &App) {

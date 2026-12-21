@@ -236,6 +236,8 @@ struct Reader {
     feed: Arc<Feed>,
     interval: Duration,
     last: Option<Instant>,
+    /// El último fotograma publicado era totalmente transparente.
+    empty: bool,
 }
 
 impl Reader {
@@ -245,7 +247,7 @@ impl Reader {
     fn on_frame(&mut self, pool: &Direct3D11CaptureFramePool) -> windows::core::Result<()> {
         let Ok(frame) = pool.TryGetNextFrame() else { return Ok(()) };
         self.feed.arrived.fetch_add(1, Ordering::Relaxed);
-        let interval = if self.feed.wanted() { self.interval } else { Duration::from_secs(1) };
+        let interval = if self.feed.wanted() { self.interval.max(crate::sources::capture_interval(60).saturating_sub(Duration::from_millis(2))) } else { Duration::from_secs(1) };
         let now = Instant::now();
         if self.last.map(|t| now - t < interval).unwrap_or(false) {
             return Ok(());
@@ -283,7 +285,15 @@ impl Reader {
             let pitch = map.RowPitch as usize;
             let data = std::slice::from_raw_parts(map.pData as *const u8, pitch * h as usize);
             let row = (w * 4) as usize;
-            let mut out = Vec::with_capacity(row * h as usize);
+            // las alertas pasan casi todo el tiempo vacías: si ya se publicó un fotograma
+            // transparente, otro igual no se copia ni se sube a la GPU
+            let empty = data.chunks_exact(pitch).all(|r| is_zero(&r[..row]));
+            if empty && self.empty {
+                self.ctx.Unmap(st, 0);
+                return Ok(());
+            }
+            self.empty = empty;
+            let mut out = crate::sources::take_buf(row * h as usize);
             if pitch == row {
                 out.extend_from_slice(data);
             } else {
@@ -296,6 +306,12 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+/// ¿Todo a cero? (de 16 en 16 bytes; sale en cuanto encuentra algo)
+fn is_zero(b: &[u8]) -> bool {
+    let (chunks, rest) = b.as_chunks::<16>();
+    chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && rest.iter().all(|x| *x == 0)
 }
 
 fn run(spec: &BrowserSpec, feed: &Arc<Feed>, rx: &Receiver<Cmd>, pid_out: &AtomicU32) -> std::result::Result<(), String> {
@@ -410,6 +426,7 @@ fn run(spec: &BrowserSpec, feed: &Arc<Feed>, rx: &Receiver<Cmd>, pid_out: &Atomi
         feed: feed.clone(),
         interval: Duration::from_micros(1_000_000 / spec.fps.clamp(1, 60) as u64 - 2000),
         last: None,
+        empty: false,
     }));
     let r2 = reader.clone();
     pool.FrameArrived(&TypedEventHandler::new(move |p: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
@@ -477,6 +494,17 @@ fn run(spec: &BrowserSpec, feed: &Arc<Feed>, rx: &Receiver<Cmd>, pid_out: &Atomi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_check() {
+        let mut v = vec![0u8; 100];
+        assert!(is_zero(&v));
+        v[99] = 1;
+        assert!(!is_zero(&v));
+        v[99] = 0;
+        v[20] = 1;
+        assert!(!is_zero(&v));
+    }
 
     #[test]
     fn file_paths_become_urls() {

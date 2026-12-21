@@ -275,8 +275,21 @@ fn open_stream(kind: &AudioKind, input: Arc<Input>) -> Result<cpal::Stream, Stri
     Ok(stream)
 }
 
+/// Dispositivo predeterminado de Windows ahora mismo (None si la fuente usa uno fijo).
+fn default_id(kind: &AudioKind) -> Option<String> {
+    let host = cpal::default_host();
+    let d = match kind {
+        AudioKind::Output { device: None } => host.default_output_device(),
+        AudioKind::Input { device: None } => host.default_input_device(),
+        _ => return None,
+    };
+    d?.id().ok().map(|i| i.to_string())
+}
+
 struct DeviceRun {
     kind: AudioKind,
+    /// Predeterminado que se abrió (para seguirlo si cambia en Windows).
+    default: Option<String>,
     _stream: Option<cpal::Stream>,
 }
 
@@ -308,6 +321,18 @@ impl Mixer {
         let inp = Input::new(name);
         self.inputs.lock().insert(id, inp.clone());
         inp
+    }
+
+    /// Como `register_external`, salvo que `stop` ya esté puesta (la fuente se quitó). Se mira con
+    /// el cerrojo tomado: quien la quita pone `stop` y luego llama a `unregister`.
+    pub fn register_unless(&self, id: u64, name: &str, stop: &AtomicBool) -> Option<Arc<Input>> {
+        let mut g = self.inputs.lock();
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let inp = Input::new(name);
+        g.insert(id, inp.clone());
+        Some(inp)
     }
 
     pub fn unregister(&self, id: u64) {
@@ -356,7 +381,7 @@ impl Mixer {
                     }
                 };
                 self.inputs.lock().insert(s.id, inp);
-                devices.insert(s.id, DeviceRun { kind: s.kind.clone(), _stream: stream });
+                devices.insert(s.id, DeviceRun { kind: s.kind.clone(), default: default_id(&s.kind), _stream: stream });
             }
             if let Some(inp) = self.inputs.lock().get(&s.id) {
                 inp.set_fader(s.fader);
@@ -376,6 +401,46 @@ impl Mixer {
         self.devices.lock().remove(&id);
         self.inputs.lock().remove(&id);
         self.sync(cfg);
+    }
+
+    /// Vigila los dispositivos: si uno falla (USB desconectado) o cambia el predeterminado de
+    /// Windows, lo vuelve a abrir solo. Nunca abre nada con los cerrojos tomados.
+    pub fn spawn_watch(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("audio-reconexion".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(4));
+                let Some(me) = me.upgrade() else { return };
+                me.reconnect();
+            }
+        });
+    }
+
+    fn reconnect(&self) {
+        let list: Vec<(u64, AudioKind, Option<String>)> = self.devices.lock().iter().map(|(id, r)| (*id, r.kind.clone(), r.default.clone())).collect();
+        for (id, kind, old) in list {
+            let Some(inp) = self.input(id) else { continue };
+            let failed = inp.error.lock().is_some();
+            let now = default_id(&kind);
+            let moved = now.is_some() && now != old;
+            if !failed && !moved {
+                continue;
+            }
+            let Ok(stream) = open_stream(&kind, inp.clone()) else { continue };
+            let mut d = self.devices.lock();
+            // mientras se abría pudieron quitar la fuente o cambiarla de dispositivo
+            if let Some(run) = d.get_mut(&id)
+                && run.kind == kind
+                && self.input(id).is_some_and(|i| Arc::ptr_eq(&i, &inp))
+            {
+                run.default = now;
+                let before = run._stream.replace(stream);
+                drop(d);
+                drop(before);
+                *inp.error.lock() = None;
+                crate::output::log_to_file(&format!("[AUDIO] «{}» {}", inp.name.lock(), if failed { "reconectado" } else { "pasa al nuevo dispositivo predeterminado" }));
+            }
+        }
     }
 
     /// Hilo de mezcla: bloques de 10 ms al ritmo del reloj de pared.

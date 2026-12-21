@@ -133,7 +133,7 @@ impl ChatEvent {
 
 #[derive(Default)]
 pub struct ChatState {
-    pub msgs: VecDeque<ChatMsg>,
+    pub msgs: VecDeque<Arc<ChatMsg>>,
     /// Eventos, aparte del chat (más nuevo al final).
     pub events: VecDeque<ChatEvent>,
     /// Estado de cada conexión, para mostrarlo en el panel.
@@ -151,7 +151,7 @@ impl ChatState {
         if self.msgs.len() >= MAX_MSGS {
             self.msgs.pop_front();
         }
-        self.msgs.push_back(m);
+        self.msgs.push_back(Arc::new(m));
         self.version += 1;
     }
 
@@ -167,7 +167,7 @@ impl ChatState {
         if self.msgs.len() >= MAX_MSGS {
             self.msgs.pop_front();
         }
-        self.msgs.push_back(m);
+        self.msgs.push_back(Arc::new(m));
         self.version += 1;
     }
     pub fn push_event(&mut self, e: ChatEvent) {
@@ -219,6 +219,7 @@ impl Chat {
                     while !sp.load(Ordering::Acquire) {
                         st.lock().set_status(p, "conectando…");
                         n();
+                        let t0 = std::time::Instant::now();
                         let r = match p {
                             Platform::Kick => run_kick(&ch, &st, &sp, &n),
                             Platform::Twitch => run_twitch(&ch, &st, &sp, &n),
@@ -227,6 +228,10 @@ impl Chat {
                         };
                         if sp.load(Ordering::Acquire) {
                             break;
+                        }
+                        // estuvo conectado un buen rato: fue un corte suelto, se vuelve enseguida
+                        if t0.elapsed() > Duration::from_secs(60) {
+                            wait = 2;
                         }
                         st.lock().set_status(p, format!("desconectado ({}), reintentando…", r.err().unwrap_or_default()));
                         n();

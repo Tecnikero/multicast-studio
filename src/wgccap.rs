@@ -32,7 +32,7 @@ pub enum Origin {
 struct Cap {
     feed: Arc<Feed>,
     origin: Origin,
-    interval: Duration,
+    fps: u32,
     last: Instant,
     scratch: Vec<u8>,
     cursors: HashMap<isize, Option<CursorImg>>,
@@ -45,12 +45,11 @@ impl GraphicsCaptureApiHandler for Cap {
     type Error = String;
     fn new(ctx: Context<Self::Flags>) -> Result<Self, String> {
         let (feed, fps, origin, arrived) = ctx.flags;
-        let interval = Duration::from_micros(1_000_000 / fps.clamp(1, 120) as u64);
-        Ok(Self { feed, origin, interval, last: Instant::now() - interval, scratch: Vec::new(), cursors: HashMap::new(), arrived })
+        Ok(Self { feed, origin, fps, last: Instant::now() - Duration::from_secs(1), scratch: Vec::new(), cursors: HashMap::new(), arrived })
     }
     fn on_frame_arrived(&mut self, frame: &mut Frame, _c: InternalCaptureControl) -> Result<(), String> {
         self.arrived.store(now_ms(), Ordering::Relaxed);
-        if self.last.elapsed() < self.interval || !self.feed.wanted() {
+        if self.last.elapsed() < crate::sources::capture_interval(self.fps) || !self.feed.wanted() {
             return Ok(());
         }
         self.last = Instant::now();
@@ -62,7 +61,8 @@ impl GraphicsCaptureApiHandler for Cap {
         if data.len() != (w * h * 4) as usize {
             return Ok(());
         }
-        let mut px = data.to_vec();
+        let mut px = crate::sources::take_buf(data.len());
+        px.extend_from_slice(data);
         // cursor: solo si Windows lo muestra (los juegos lo ocultan al jugar)
         unsafe {
             let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };

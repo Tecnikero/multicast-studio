@@ -500,7 +500,10 @@ impl Compositor {
         });
         draws.truncate(MAX_DRAWS as usize);
         if !draws.is_empty() {
-            let bytes: Vec<u8> = draws.iter().flat_map(|d| bytemuck::bytes_of(&d.u).to_vec()).collect();
+            let mut bytes = Vec::with_capacity(draws.len() * SLOT as usize);
+            for d in &draws {
+                bytes.extend_from_slice(bytemuck::bytes_of(&d.u));
+            }
             self.queue.write_buffer(&self.uniform_buf, 0, &bytes);
         }
 
@@ -732,6 +735,7 @@ pub fn spawn(
                         s.cfg.settings.preview_fps.clamp(5, canvas)
                     }
                 };
+                crate::sources::DRAW_FPS.store(fps, Ordering::Relaxed);
                 let frame = Duration::from_secs_f64(1.0 / fps as f64);
                 let t0 = Instant::now();
                 if !want || crate::diag::legacy() {

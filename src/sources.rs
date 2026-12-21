@@ -21,6 +21,49 @@ pub struct FrameData {
     pub fmt: u8,
 }
 
+/// Búferes de fotograma ya usados, para no pedir a Windows (y poner a cero) 8 MB nuevos por cada
+/// fotograma de cada fuente. Acotado: como mucho `POOL_MAX` guardados.
+static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+const POOL_MAX: usize = 4;
+const POOL_MIN_BYTES: usize = 1 << 20;
+
+impl Drop for FrameData {
+    fn drop(&mut self) {
+        if self.rgba.capacity() >= POOL_MIN_BYTES {
+            let v = std::mem::take(&mut self.rgba);
+            let mut p = POOL.lock();
+            if p.len() >= POOL_MAX {
+                p.remove(0); // el más viejo (quizá de un tamaño que ya no se usa)
+            }
+            p.push(v);
+        }
+    }
+}
+
+/// Un búfer vacío con sitio para `len` bytes, reutilizado si hay uno parecido.
+pub fn take_buf(len: usize) -> Vec<u8> {
+    let mut p = POOL.lock();
+    if let Some(i) = p.iter().position(|v| v.capacity() >= len && v.capacity() <= len.saturating_mul(2)) {
+        let mut v = p.swap_remove(i);
+        drop(p);
+        v.clear();
+        return v;
+    }
+    drop(p);
+    Vec::with_capacity(len)
+}
+
+/// FPS a los que se está dibujando el lienzo ahora (los pone el compositor; 0 = aún no se sabe).
+/// Sin emitir solo hace falta la vista previa: capturar más rápido que eso es trabajo tirado.
+pub static DRAW_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tiempo mínimo entre fotogramas de una captura configurada a `fps`.
+pub fn capture_interval(fps: u32) -> std::time::Duration {
+    let draw = DRAW_FPS.load(Ordering::Relaxed);
+    let f = if draw == 0 { fps } else { fps.min(draw.max(10)) };
+    std::time::Duration::from_micros(1_000_000 / f.clamp(1, 120) as u64)
+}
+
 #[derive(Default)]
 pub struct Feed {
     frame: Mutex<Option<Arc<FrameData>>>,
@@ -121,6 +164,8 @@ pub struct SourceManager {
     items: HashMap<u64, String>,
     pub fps: u32,
     mixer: Arc<Mixer>,
+    /// Un vídeo acaba de registrar su audio en el mezclador (hay que reaplicar los faders).
+    audio_changed: Arc<AtomicBool>,
     /// Captura del audio del árbol de procesos de WebView2 (pid, captura).
     browser_audio: Option<(u32, crate::procaudio::ProcessCapture)>,
 }
@@ -183,7 +228,7 @@ pub fn find_window(title: &str, process: &str) -> Option<Window> {
 
 impl SourceManager {
     pub fn new(fps: u32, mixer: Arc<Mixer>) -> Self {
-        Self { entries: HashMap::new(), items: HashMap::new(), fps, mixer, browser_audio: None }
+        Self { entries: HashMap::new(), items: HashMap::new(), fps, mixer, audio_changed: Default::default(), browser_audio: None }
     }
 
     pub fn feed(&self, id: u64) -> Option<Arc<Feed>> {
@@ -249,6 +294,11 @@ impl SourceManager {
     /// Mantiene la captura de audio de los navegadores. Devuelve `true` si la entrada del
     /// mezclador apareció o desapareció (hay que reaplicar los faders).
     pub fn poll(&mut self) -> bool {
+        let media = self.audio_changed.swap(false, Ordering::AcqRel);
+        self.poll_browser_audio() || media
+    }
+
+    fn poll_browser_audio(&mut self) -> bool {
         let pid = self.entries.values().find_map(|e| match &e.running {
             Some(Running::Browser(b)) => Some(b.browser_pid.load(Ordering::Acquire)).filter(|p| *p != 0),
             _ => None,
@@ -334,30 +384,40 @@ impl SourceManager {
                 Some(Running::Process(spawn_reader(job, feed, None)))
             }
             SourceKind::Media { path, looped } => {
-                let url = path.to_string_lossy().into_owned();
-                let info = match crate::avdec::probe(&url) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        feed.set_error(e);
-                        return None;
-                    }
-                };
-                let (mut w, mut h) = (info.0 as f32, info.1 as f32);
-                let k = (1920.0 / w).min(1080.0 / h).min(1.0);
-                w *= k;
-                h *= k;
-                let (w, h) = ((w as u32).max(2) & !1, (h as u32).max(2) & !1);
-                let audio = info.2.then(|| {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.mixer.register_external(id, &name)
+                // abrir el archivo puede tardar (disco dormido, red): se hace en el hilo de la fuente.
+                // Aquí se tiene el cerrojo de las fuentes y el compositor lo necesita en cada
+                // fotograma: antes, añadir un vídeo lento paraba la emisión.
+                let (path, looped, mixer, changed) = (path.clone(), *looped, self.mixer.clone(), self.audio_changed.clone());
+                let stop = Arc::new(AtomicBool::new(false));
+                let st = stop.clone();
+                std::thread::spawn(move || {
+                    crate::diag::name_thread("fuente-video");
+                    let url = path.to_string_lossy().into_owned();
+                    let info = match crate::avdec::probe(&url) {
+                        Ok(i) => i,
+                        Err(e) => return feed.set_error(e),
+                    };
+                    let (mut w, mut h) = (info.0 as f32, info.1 as f32);
+                    let k = (1920.0 / w).min(1080.0 / h).min(1.0);
+                    w *= k;
+                    h *= k;
+                    let (w, h) = ((w as u32).max(2) & !1, (h as u32).max(2) & !1);
+                    let audio = info.2.then(|| {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        mixer.register_unless(id, &name, &st)
+                    });
+                    let audio = match audio {
+                        Some(None) => return, // la fuente se quitó mientras se abría
+                        Some(Some(a)) => {
+                            changed.store(true, Ordering::Release);
+                            Some(a)
+                        }
+                        None => None,
+                    };
+                    let job = Job { url, format: None, variants: vec![Vec::new()], w, h, fit: crate::avdec::Fit::Stretch, realtime: true, looped, what: "el vídeo" };
+                    run_reader(job, &feed, audio, &st);
                 });
-                let has_audio = audio.is_some();
-                let job = Job { url, format: None, variants: vec![Vec::new()], w, h, fit: crate::avdec::Fit::Stretch, realtime: true, looped: *looped, what: "el vídeo" };
-                let mut p = spawn_reader(job, feed, audio);
-                if has_audio {
-                    p.audio_id = Some(id);
-                }
-                Some(Running::Process(p))
+                Some(Running::Process(Proc { stop, audio_id: Some(id) }))
             }
         }
     }
@@ -392,61 +452,63 @@ struct Job {
 /// entrada en el mezclador) va al mezclador.
 fn spawn_reader(job: Job, feed: Arc<Feed>, audio: Option<Arc<crate::audio::Input>>) -> Proc {
     let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            crate::diag::name_thread("fuente-video");
-            let mut last_err = String::new();
-            for v in &job.variants {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                let want = || feed.wanted();
-                let o = crate::avdec::Opts {
-                    url: &job.url,
-                    format: job.format,
-                    input_opts: v.iter().map(|(k, v)| (*k, v.clone())).collect(),
-                    decoder: None,
-                    width: job.w,
-                    height: job.h,
-                    out: crate::avdec::OutFmt::Rgba,
-                    fit: job.fit,
-                    realtime: job.realtime,
-                    looped: job.looped,
-                    threads: 0,
-                    want: Some(&want),
-                };
-                let (w, h) = (job.w, job.h);
-                let mut on_frame = |buf: Vec<u8>| {
-                    feed.publish(FrameData { width: w, height: h, rgba: buf, fmt: 0 });
-                    true
-                };
-                let mut push = |s: &[f32]| {
-                    if let Some(a) = &audio {
-                        a.push(s);
-                    }
-                };
-                let on_audio: Option<&mut dyn FnMut(&[f32])> = if audio.is_some() { Some(&mut push) } else { None };
-                match crate::avdec::run(&o, &stop, &mut on_frame, on_audio) {
-                    Ok(end) if end.frames > 0 => {
-                        if let Some(e) = end.error
-                            && !stop.load(Ordering::Acquire)
-                        {
-                            // funcionó y luego se cortó (cámara desconectada)
-                            feed.set_error(format!("Se interrumpió {}: {e}", job.what));
-                        }
-                        return; // fin del archivo sin bucle: se queda el último fotograma
-                    }
-                    Ok(end) => last_err = end.error.unwrap_or_default(),
-                    Err(e) => last_err = e,
-                }
-            }
-            if !stop.load(Ordering::Acquire) {
-                feed.set_error(format!("No se pudo abrir {}: {}", job.what, if last_err.is_empty() { "sin datos".into() } else { last_err }));
-            }
-        });
-    }
+    let st = stop.clone();
+    std::thread::spawn(move || {
+        crate::diag::name_thread("fuente-video");
+        run_reader(job, &feed, audio, &st);
+    });
     Proc { stop, audio_id: None }
+}
+
+fn run_reader(job: Job, feed: &Feed, audio: Option<Arc<crate::audio::Input>>, stop: &AtomicBool) {
+    let mut last_err = String::new();
+    for v in &job.variants {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let want = || feed.wanted();
+        let o = crate::avdec::Opts {
+            url: &job.url,
+            format: job.format,
+            input_opts: v.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            decoder: None,
+            width: job.w,
+            height: job.h,
+            out: crate::avdec::OutFmt::Rgba,
+            fit: job.fit,
+            realtime: job.realtime,
+            looped: job.looped,
+            threads: 0,
+            want: Some(&want),
+        };
+        let (w, h) = (job.w, job.h);
+        let mut on_frame = |buf: Vec<u8>| {
+            feed.publish(FrameData { width: w, height: h, rgba: buf, fmt: 0 });
+            true
+        };
+        let mut push = |s: &[f32]| {
+            if let Some(a) = &audio {
+                a.push(s);
+            }
+        };
+        let on_audio: Option<&mut dyn FnMut(&[f32])> = if audio.is_some() { Some(&mut push) } else { None };
+        match crate::avdec::run(&o, stop, &mut on_frame, on_audio) {
+            Ok(end) if end.frames > 0 => {
+                if let Some(e) = end.error
+                    && !stop.load(Ordering::Acquire)
+                {
+                    // funcionó y luego se cortó (cámara desconectada)
+                    feed.set_error(format!("Se interrumpió {}: {e}", job.what));
+                }
+                return; // fin del archivo sin bucle: se queda el último fotograma
+            }
+            Ok(end) => last_err = end.error.unwrap_or_default(),
+            Err(e) => last_err = e,
+        }
+    }
+    if !stop.load(Ordering::Acquire) {
+        feed.set_error(format!("No se pudo abrir {}: {}", job.what, if last_err.is_empty() { "sin datos".into() } else { last_err }));
+    }
 }
 
 /// Cámaras DirectShow disponibles (nombres).
@@ -619,6 +681,18 @@ pub fn render_text(st: &TextStyle) -> Result<FrameData, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_buffers_are_reused() {
+        let n = 3 << 20;
+        let mut b = take_buf(n);
+        b.resize(n, 7);
+        let p = b.as_ptr();
+        drop(FrameData { width: 1, height: 1, rgba: b, fmt: 0 });
+        let b2 = take_buf(n);
+        assert!(b2.is_empty() && b2.capacity() >= n);
+        assert_eq!(b2.as_ptr(), p);
+    }
 
     #[test]
     fn distance_field_is_euclidean() {

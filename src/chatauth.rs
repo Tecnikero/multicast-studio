@@ -256,7 +256,18 @@ impl Auth {
         let rt = self.0.lock().s.twitch.as_ref().map(|t| t.refresh.clone()).unwrap_or_default();
         let (st, v) = post_form("https://id.twitch.tv/oauth2/token", &form(&[("client_id", cid), ("grant_type", "refresh_token"), ("refresh_token", &rt)]))?;
         if st != 200 {
-            self.0.lock().s.twitch = None;
+            // un fallo del servidor (500, límite de peticiones…) no es una sesión caducada
+            if !matches!(st, 400 | 401 | 403) {
+                return Err(format!("Twitch no responde bien ahora ({st}): inténtalo en un momento"));
+            }
+            {
+                let mut g = self.0.lock();
+                // otro hilo la renovó mientras tanto: la clave vieja ya no vale, pero la sesión sí
+                if g.s.twitch.as_ref().is_some_and(|t| t.refresh != rt) {
+                    return Ok(());
+                }
+                g.s.twitch = None;
+            }
             self.save();
             return Err("la sesión de Twitch caducó: inicia sesión otra vez".into());
         }
@@ -407,7 +418,18 @@ impl Auth {
             &form(&[("refresh_token", &rt), ("client_id", &apps.kick_client_id), ("client_secret", &apps.kick_secret), ("grant_type", "refresh_token")]),
         )?;
         if st != 200 {
-            self.0.lock().s.kick = None;
+            // un fallo del servidor (500, límite de peticiones…) no es una sesión caducada
+            if !matches!(st, 400 | 401 | 403) {
+                return Err(format!("Kick no responde bien ahora ({st}): inténtalo en un momento"));
+            }
+            {
+                let mut g = self.0.lock();
+                // otro hilo la renovó mientras tanto: la clave vieja ya no vale, pero la sesión sí
+                if g.s.kick.as_ref().is_some_and(|t| t.refresh != rt) {
+                    return Ok(());
+                }
+                g.s.kick = None;
+            }
             self.save();
             return Err("la sesión de Kick caducó: inicia sesión otra vez".into());
         }

@@ -334,7 +334,8 @@ impl State {
             }
             match o.out {
                 OutFmt::Rgba => {
-                    let mut buf = vec![0u8; w * h * 4];
+                    let mut buf = crate::sources::take_buf(w * h * 4);
+                    buf.resize(w * h * 4, 0);
                     let (ox, oy) = ((w - dw) / 2, (h - dh) / 2);
                     let dst = [buf.as_mut_ptr().add((oy * w + ox) * 4), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
                     let ls = [(w * 4) as c_int, 0, 0, 0];
@@ -344,7 +345,8 @@ impl State {
                 OutFmt::Yuva420p => {
                     // planos seguidos sin relleno (lo que espera el compositor); Fit::Stretch
                     let (cw, ch) = (dw / 2, dh / 2);
-                    let mut buf = vec![0u8; dw * dh * 2 + cw * ch * 2];
+                    let mut buf = crate::sources::take_buf(dw * dh * 2 + cw * ch * 2);
+                    buf.resize(dw * dh * 2 + cw * ch * 2, 0);
                     let p = buf.as_mut_ptr();
                     let dst = [p, p.add(dw * dh), p.add(dw * dh + cw * ch), p.add(dw * dh + cw * ch * 2)];
                     let ls = [dw as c_int, cw as c_int, cw as c_int, dw as c_int];

@@ -165,7 +165,7 @@ impl SourceKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: u64,
     pub name: String,
@@ -188,7 +188,7 @@ fn one() -> f32 {
     1.0
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Scene {
     pub id: u64,
     pub name: String,
@@ -359,6 +359,8 @@ pub struct Settings {
     pub preview_fps: u32,
     /// Aviso grande y en la barra de tareas cuando el micrófono está silenciado.
     pub mute_warning: bool,
+    /// Grabar en el disco cada vez que se emite (y parar la grabación al parar la emisión).
+    pub record_with_stream: bool,
 }
 
 impl Default for Settings {
@@ -381,6 +383,7 @@ impl Default for Settings {
             transition_ms: 300,
             update_check: true,
             mute_warning: true,
+            record_with_stream: false,
         }
     }
 }
@@ -431,6 +434,8 @@ pub struct Config {
     pub chat: ChatCfg,
     /// Emotes en el chat (Twitch, Kick, BetterTTV, FFZ, 7TV).
     pub chat_emotes: bool,
+    /// Tamaño de la letra del chat (puntos).
+    pub chat_text: f32,
     /// Apps de desarrollador para escribir en el chat (Twitch, Kick).
     pub chat_apps: ChatApps,
     pub hotkeys: Vec<Hotkey>,
@@ -670,6 +675,7 @@ impl Default for Config {
             layout: LayoutCfg::default(),
             chat: ChatCfg::default(),
             chat_emotes: true,
+            chat_text: 13.0,
             chat_apps: ChatApps::default(),
             hotkeys: Vec::new(),
         }
@@ -723,10 +729,33 @@ impl Config {
             cfg.chat_apps.kick_secret = k;
         }
         cfg.layout.fix();
+        cfg.chat_text = if cfg.chat_text.is_finite() { cfg.chat_text.clamp(10.0, 24.0) } else { 13.0 };
         cfg
     }
 
+    /// Turno para guardar: se pide al copiar la configuración (así una copia vieja que se
+    /// escribe tarde, desde otro hilo, nunca pisa a una más nueva).
+    pub fn save_turn() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
+        self.save_as(Self::save_turn())
+    }
+
+    pub fn save_as(&self, turn: u64) -> anyhow::Result<()> {
+        static LAST: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+        let mut last = LAST.lock();
+        if turn < *last {
+            return Ok(());
+        }
+        self.write()?;
+        *last = turn;
+        Ok(())
+    }
+
+    fn write(&self) -> anyhow::Result<()> {
         let mut copy = self.clone();
         for d in &mut copy.destinations {
             if d.key.is_empty() && d.key_unreadable {
@@ -851,5 +880,22 @@ mod crash_cfg {
         c.destinations = vec![d];
         c.save().unwrap();
         println!("perfil en {}", Config::path().display());
+    }
+}
+
+#[cfg(test)]
+mod save_order {
+    use super::*;
+
+    /// Una copia vieja que llega tarde no pisa a la nueva.
+    #[test]
+    fn old_copy_never_wins() {
+        let (mut a, mut b) = (Config::default(), Config::default());
+        a.chat_text = 11.0;
+        b.chat_text = 19.0;
+        let (ta, tb) = (Config::save_turn(), Config::save_turn());
+        b.save_as(tb).unwrap();
+        a.save_as(ta).unwrap();
+        assert_eq!(Config::load().chat_text, 19.0);
     }
 }
