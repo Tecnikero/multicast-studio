@@ -203,6 +203,7 @@ pub struct App {
     chat_input: String,
     /// None = todas las plataformas con sesión
     chat_target: Option<crate::chat::Platform>,
+    chat_warm: Option<std::time::Instant>,
     emote_cache: crate::emotes::Cache,
     /// Motor gráfico y desde cuándo dibuja (a los 5 s se da por bueno, ver gpu.rs).
     gpu_check: Option<(std::time::Instant, eframe::wgpu::Backend)>,
@@ -339,6 +340,7 @@ impl App {
             chat_auth: crate::chatauth::Auth::load(),
             chat_input: String::new(),
             chat_target: None,
+            chat_warm: None,
             emote_cache: Default::default(),
             gpu_check: Some((std::time::Instant::now(), rs.adapter.get_info().backend)),
             accounts_open: false,
@@ -3556,6 +3558,12 @@ impl App {
             let hint = if logged.is_empty() { "Inicia sesión en Opciones para escribir" } else { "Escribe un mensaje…" };
             let w = (ui.available_width() - 62.0).max(60.0);
             let r = ui.add_enabled(!logged.is_empty(), egui::TextEdit::singleline(&mut self.chat_input).hint_text(hint).char_limit(500).desired_width(w));
+            // al empezar a escribir se deja todo listo (ids de canal, conexión abierta)
+            if r.changed() && self.chat_warm.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(60)) {
+                self.chat_warm = Some(std::time::Instant::now());
+                let chans = self.shared.lock().cfg.chat.clone();
+                self.chat_auth.warm(chans);
+            }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 send = true;
                 r.request_focus();
@@ -3569,7 +3577,18 @@ impl App {
                 (s.cfg.chat_apps.clone(), s.cfg.chat.clone())
             };
             let c = ui.ctx().clone();
-            self.chat_auth.send(to, apps, chans, std::mem::take(&mut self.chat_input).trim().to_string(), Arc::new(move || c.request_repaint()));
+            let text = std::mem::take(&mut self.chat_input).trim().to_string();
+            // se ve al momento en el chat; cuando la plataforma lo devuelve no se repite
+            if let Some(chat) = &self.chat {
+                let mut st = chat.state.lock();
+                for p in &to {
+                    if let Some(user) = self.chat_auth.logged(*p) {
+                        let parts = crate::emotes::third_party(vec![crate::emotes::Part::Text(text.clone())], None);
+                        st.push_own(crate::chat::ChatMsg { platform: *p, user, color: None, text: text.clone(), parts });
+                    }
+                }
+            }
+            self.chat_auth.send(to, apps, chans, text, Arc::new(move || c.request_repaint()));
         }
         if let Some((msg, ok, t)) = self.chat_auth.0.lock().last.clone()
             && t.elapsed() < std::time::Duration::from_secs(if ok { 3 } else { 10 })

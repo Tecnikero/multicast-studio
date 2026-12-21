@@ -106,6 +106,12 @@ fn file() -> std::path::PathBuf {
     crate::access::data_dir().join("sesiones-chat.dat")
 }
 
+/// Un solo agente para toda la app: reutiliza la conexión TLS (cada mensaje no paga el saludo).
+fn shared_agent() -> &'static ureq::Agent {
+    static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    A.get_or_init(agent)
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
@@ -130,7 +136,7 @@ fn form(pairs: &[(&str, &str)]) -> String {
 
 /// (estado HTTP, JSON)
 fn post_form(url: &str, body: &str) -> Result<(u16, serde_json::Value), String> {
-    let mut r = agent().post(url).header("Content-Type", "application/x-www-form-urlencoded").send(body.to_string()).map_err(|e| e.to_string())?;
+    let mut r = shared_agent().post(url).header("Content-Type", "application/x-www-form-urlencoded").send(body.to_string()).map_err(|e| e.to_string())?;
     let st = r.status().as_u16();
     let t = r.body_mut().read_to_string().unwrap_or_default();
     Ok((st, serde_json::from_str(&t).unwrap_or(serde_json::Value::Null)))
@@ -283,7 +289,7 @@ impl Auth {
                 }
             };
             let body = serde_json::json!({"broadcaster_id": bid, "sender_id": t.user_id, "message": text});
-            let mut r = agent()
+            let mut r = shared_agent()
                 .post("https://api.twitch.tv/helix/chat/messages")
                 .header("Authorization", &format!("Bearer {}", t.access))
                 .header("Client-Id", cid)
@@ -387,7 +393,7 @@ impl Auth {
             return Err(format!("Kick rechazó el inicio de sesión ({st}): {}", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("")));
         }
         let mut t = Token { access: v["access_token"].as_str().unwrap_or_default().into(), refresh: v["refresh_token"].as_str().unwrap_or_default().into(), ..Default::default() };
-        let mut r = agent().get("https://api.kick.com/public/v1/users").header("Authorization", &format!("Bearer {}", t.access)).call().map_err(|e| e.to_string())?;
+        let mut r = shared_agent().get("https://api.kick.com/public/v1/users").header("Authorization", &format!("Bearer {}", t.access)).call().map_err(|e| e.to_string())?;
         let u: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
         t.user_id = u["data"][0]["user_id"].as_u64().map(|x| x.to_string()).unwrap_or_default();
         t.login = u["data"][0]["name"].as_str().unwrap_or_default().into();
@@ -415,28 +421,31 @@ impl Auth {
         Ok(())
     }
 
-    fn kick_send(&self, apps: &ChatApps, channel: &str, text: &str) -> Result<(), String> {
+    /// Id de usuario del dueño de un canal de Kick (se guarda).
+    fn kick_id(&self, channel: &str) -> Result<String, String> {
         let key = format!("k:{channel}");
         let cached = self.0.lock().ids.get(&key).cloned();
-        let bid = match cached {
-            Some(b) => b,
-            None => {
-                let mut r = agent()
-                    .get(format!("https://kick.com/api/v2/channels/{channel}"))
-                    .header("User-Agent", "Mozilla/5.0")
-                    .header("Accept", "application/json")
-                    .call()
-                    .map_err(|e| e.to_string())?;
-                let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).map_err(|_| "canal de Kick no encontrado".to_string())?;
-                let b = v["user_id"].as_u64().ok_or("canal de Kick no encontrado")?.to_string();
-                self.0.lock().ids.insert(key, b.clone());
-                b
-            }
-        };
+        if let Some(b) = cached {
+            return Ok(b);
+        }
+        let mut r = shared_agent()
+            .get(format!("https://kick.com/api/v2/channels/{channel}"))
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).map_err(|_| "canal de Kick no encontrado".to_string())?;
+        let b = v["user_id"].as_u64().ok_or("canal de Kick no encontrado")?.to_string();
+        self.0.lock().ids.insert(key, b.clone());
+        Ok(b)
+    }
+
+    fn kick_send(&self, apps: &ChatApps, channel: &str, text: &str) -> Result<(), String> {
+        let bid = self.kick_id(channel)?;
         for attempt in 0..2 {
             let Some(t) = self.0.lock().s.kick.clone() else { return Err("no has iniciado sesión en Kick".into()) };
             let body = serde_json::json!({"broadcaster_user_id": bid.parse::<u64>().unwrap_or(0), "content": text, "type": "user"});
-            let mut r = agent()
+            let mut r = shared_agent()
                 .post("https://api.kick.com/public/v1/chat")
                 .header("Authorization", &format!("Bearer {}", t.access))
                 .header("Content-Type", "application/json")
@@ -492,7 +501,7 @@ impl Auth {
     fn kick_stream(&self, apps: &ChatApps) -> Result<StreamInfo, String> {
         for attempt in 0..2 {
             let Some(t) = self.0.lock().s.kick.clone() else { return Err("sin sesión".into()) };
-            let mut r = agent().get("https://api.kick.com/public/v1/channels").header("Authorization", &format!("Bearer {}", t.access)).call().map_err(|e| e.to_string())?;
+            let mut r = shared_agent().get("https://api.kick.com/public/v1/channels").header("Authorization", &format!("Bearer {}", t.access)).call().map_err(|e| e.to_string())?;
             let st = r.status().as_u16();
             let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
             if st == 401 && attempt == 0 {
@@ -513,25 +522,68 @@ impl Auth {
     // ------------------------------------------------------------ envío
 
     /// Envía `text` a las plataformas indicadas (en otro hilo); el resultado queda en `last`.
+    /// Mientras se escribe: deja resueltos los ids de los canales y la conexión abierta, para
+    /// que al pulsar Enviar solo quede la petición del mensaje.
+    pub fn warm(&self, chans: ChatCfg) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let chans = chans.normalized();
+            if !chans.kick.is_empty() && me.logged(Platform::Kick).is_some() {
+                let _ = me.kick_id(&chans.kick);
+                if let Ok(mut r) = shared_agent().get("https://api.kick.com/public/v1/chat").call() {
+                    let _ = r.body_mut().read_to_string();
+                }
+            }
+            if !chans.twitch.is_empty()
+                && let Some(t) = me.0.lock().s.twitch.clone()
+            {
+                let key = format!("t:{}", chans.twitch);
+                let cached = me.0.lock().ids.contains_key(&key);
+                if !cached {
+                    let cid = effective(&ChatApps::default()).twitch_client_id;
+                    if let Ok((200, u)) = twitch_get(&cid, &t.access, &format!("https://api.twitch.tv/helix/users?login={}", enc(&chans.twitch)))
+                        && let Some(id) = u["data"][0]["id"].as_str()
+                    {
+                        me.0.lock().ids.insert(key, id.to_string());
+                    }
+                }
+            }
+        });
+    }
+
     pub fn send(&self, to: Vec<Platform>, apps: ChatApps, chans: ChatCfg, text: String, n: Notify) {
         let me = self.clone();
         std::thread::spawn(move || {
             let chans = chans.normalized();
             let apps = effective(&apps);
             let cid = apps.twitch_client_id.clone();
+            // a cada plataforma en paralelo: el tiempo total es el de la más lenta, no la suma
+            let handles: Vec<_> = to
+                .into_iter()
+                .map(|p| {
+                    let (me, apps, chans, text, cid) = (me.clone(), apps.clone(), chans.clone(), text.clone(), cid.clone());
+                    std::thread::spawn(move || {
+                        let t0 = Instant::now();
+                        let r = match p {
+                            Platform::Twitch if chans.twitch.is_empty() => Err("pon tu canal de Twitch en Opciones".into()),
+                            Platform::Twitch => me.twitch_send(&cid, &chans.twitch, &text),
+                            Platform::Kick if chans.kick.is_empty() => Err("pon tu canal de Kick en Opciones".into()),
+                            Platform::Kick => me.kick_send(&apps, &chans.kick, &text),
+                            _ => Err(format!("{} es solo lectura", p.name())),
+                        };
+                        crate::output::log_to_file(&format!("[CHAT] envío a {}: {} ms{}", p.name(), t0.elapsed().as_millis(), if r.is_ok() { "" } else { " (error)" }));
+                        (p, r)
+                    })
+                })
+                .collect();
             let mut errs = Vec::new();
             let mut sent = Vec::new();
-            for p in to {
-                let r = match p {
-                    Platform::Twitch if chans.twitch.is_empty() => Err("pon tu canal de Twitch en Opciones".into()),
-                    Platform::Twitch => me.twitch_send(&cid, &chans.twitch, &text),
-                    Platform::Kick if chans.kick.is_empty() => Err("pon tu canal de Kick en Opciones".into()),
-                    Platform::Kick => me.kick_send(&apps, &chans.kick, &text),
-                    _ => Err(format!("{} es solo lectura", p.name())),
-                };
-                match r {
-                    Ok(()) => sent.push(p.name()),
-                    Err(e) => errs.push(e),
+            for h in handles {
+                if let Ok((p, r)) = h.join() {
+                    match r {
+                        Ok(()) => sent.push(p.name()),
+                        Err(e) => errs.push(e),
+                    }
                 }
             }
             let msg = if errs.is_empty() { format!("Enviado a {}", sent.join(", ")) } else { errs.join(" · ") };
@@ -542,7 +594,7 @@ impl Auth {
 }
 
 fn twitch_get(cid: &str, token: &str, url: &str) -> Result<(u16, serde_json::Value), String> {
-    let mut r = agent().get(url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", cid).call().map_err(|e| e.to_string())?;
+    let mut r = shared_agent().get(url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", cid).call().map_err(|e| e.to_string())?;
     let st = r.status().as_u16();
     Ok((st, serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default()))
 }
@@ -572,6 +624,25 @@ mod tests {
 
     /// Enviar a Kick con el canal sin cachear dejaba el cerrojo tomado y se colgaba la app entera.
     /// Sin sesión, debe responder con un error en vez de quedarse bloqueado. Necesita red.
+    /// Cuánto tarda una petición a la API de Kick con conexión nueva y reutilizada. Necesita red.
+    #[test]
+    #[ignore]
+    fn send_latency() {
+        for i in 0..3 {
+            let t = Instant::now();
+            let _ = agent().post("https://api.kick.com/public/v1/chat").send("{}");
+            println!("agente nuevo #{i}: {} ms", t.elapsed().as_millis());
+        }
+        let a = shared_agent();
+        for i in 0..4 {
+            let t = Instant::now();
+            if let Ok(mut r) = a.post("https://api.kick.com/public/v1/chat").send("{}") {
+                let _ = r.body_mut().read_to_string();
+            }
+            println!("agente reutilizado #{i}: {} ms", t.elapsed().as_millis());
+        }
+    }
+
     #[test]
     #[ignore]
     fn kick_send_does_not_deadlock() {

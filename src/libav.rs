@@ -179,6 +179,9 @@ struct Inner {
     apts: i64,
     sink: *mut TsSink,
     broken: bool,
+    /// Medida del retraso del codificador: (pts, cuándo entró) y acumulados.
+    vtimes: std::collections::VecDeque<(i64, Instant)>,
+    lat: (f64, f64, u32),
 }
 
 // los punteros solo se usan con el Mutex tomado
@@ -213,6 +216,8 @@ impl LibEnc {
                 pending: Vec::new(),
                 vpts: 0,
                 apts: 0,
+                vtimes: Default::default(),
+                lat: (0.0, 0.0, 0),
                 sink: Box::into_raw(Box::new(ts)),
                 broken: false,
             };
@@ -247,6 +252,8 @@ impl LibEnc {
                     check(ff::avcodec_parameters_from_context((*st).codecpar, enc), "parámetros")?;
                     (*st).time_base = (*enc).time_base;
                 }
+                // cada paquete sale enseguida (sin esperar a llenar el búfer de 64 KB)
+                (*inner.fmt).flush_packets = 1;
                 let mut d = Dict(ptr::null_mut());
                 d.set("mpegts_flags", "+resend_headers");
                 check(ff::avformat_write_header(inner.fmt, &mut d.0), "cabecera MPEG-TS")?;
@@ -281,6 +288,11 @@ impl LibEnc {
                 }
             }
             (*f).pts = g.vpts;
+            let p = g.vpts;
+            g.vtimes.push_back((p, Instant::now()));
+            if g.vtimes.len() > 240 {
+                g.vtimes.pop_front();
+            }
             g.vpts += 1;
             let enc = g.venc;
             g.encode(enc, f, 0)
@@ -347,6 +359,25 @@ impl Inner {
                 if r < 0 {
                     self.broken = true;
                     return Err(std::io::Error::other(format!("codificador: {}", err_str(r))));
+                }
+                if stream == 0 {
+                    let pts = (*self.pkt).pts;
+                    while let Some(&(p, t)) = self.vtimes.front() {
+                        if p > pts {
+                            break;
+                        }
+                        self.vtimes.pop_front();
+                        if p == pts {
+                            let ms = t.elapsed().as_secs_f64() * 1000.0;
+                            self.lat.0 += ms;
+                            self.lat.1 = self.lat.1.max(ms);
+                            self.lat.2 += 1;
+                            if self.lat.2 >= 600 {
+                                crate::output::log_to_file(&format!("[CODIFICADOR] retraso del codificador: {:.0} ms de media, {:.0} ms como mucho", self.lat.0 / self.lat.2 as f64, self.lat.1));
+                                self.lat = (0.0, 0.0, 0);
+                            }
+                        }
+                    }
                 }
                 let st = *(*self.fmt).streams.add(stream as usize);
                 ff::av_packet_rescale_ts(self.pkt, (*enc).time_base, (*st).time_base);

@@ -222,12 +222,13 @@ fn video_args(s: &Settings) -> Vec<String> {
     let mut a: Vec<String> = match s.encoder {
         // relleno CBR: si un tramo gasta poco (escena quieta, tirón) el codificador no «ahorra»
         // para gastarlo de golpe después; la tasa queda constante como piden las plataformas
-        Encoder::Nvenc => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr", "-cbr_padding", "1", "-forced-idr", "1"],
+        // baja latencia: sin B-frames ni fotogramas retenidos en la salida
+        Encoder::Nvenc => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr", "-cbr_padding", "1", "-forced-idr", "1", "-bf", "0", "-delay", "0"],
         Encoder::Qsv => {
             let lp = if QSV_LOW_POWER.load(std::sync::atomic::Ordering::Relaxed) { "1" } else { "0" };
-            vec!["-c:v", "h264_qsv", "-preset", "veryfast", "-low_power", lp]
+            vec!["-c:v", "h264_qsv", "-preset", "veryfast", "-low_power", lp, "-async_depth", "1", "-bf", "0"]
         }
-        Encoder::Amf => vec!["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr", "-filler_data", "1"],
+        Encoder::Amf => vec!["-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "speed", "-rc", "cbr", "-filler_data", "1", "-bf", "0"],
         Encoder::X264 => vec!["-c:v", "libx264", "-preset", &s.x264_preset, "-tune", "zerolatency", "-sc_threshold", "0", "-x264-params", "nal-hrd=cbr:force-cfr=1"],
     }
     .into_iter()

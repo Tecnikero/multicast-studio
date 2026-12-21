@@ -140,10 +140,30 @@ pub struct ChatState {
     pub status: Vec<(Platform, String)>,
     /// Sube con cada mensaje (para redibujar solo si hay algo nuevo).
     pub version: u64,
+    /// Mensajes propios ya mostrados al enviar: cuando vuelven por el chat no se repiten.
+    pub echo: Vec<(Platform, String, String, std::time::Instant)>,
 }
 
 impl ChatState {
+    /// Muestra al instante un mensaje propio (sin esperar a que vuelva por el chat).
+    pub fn push_own(&mut self, m: ChatMsg) {
+        self.echo.push((m.platform, m.user.to_lowercase(), m.text.trim().to_string(), std::time::Instant::now()));
+        if self.msgs.len() >= MAX_MSGS {
+            self.msgs.pop_front();
+        }
+        self.msgs.push_back(m);
+        self.version += 1;
+    }
+
     pub(crate) fn push(&mut self, m: ChatMsg) {
+        if !self.echo.is_empty() {
+            self.echo.retain(|e| e.3.elapsed() < Duration::from_secs(20));
+            let u = m.user.to_lowercase();
+            if let Some(i) = self.echo.iter().position(|e| e.0 == m.platform && e.1 == u && e.2 == m.text.trim()) {
+                self.echo.remove(i);
+                return;
+            }
+        }
         if self.msgs.len() >= MAX_MSGS {
             self.msgs.pop_front();
         }
