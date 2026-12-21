@@ -57,6 +57,8 @@ pub struct ChatMsg {
     /// Color del nombre (el que eligió el usuario en la plataforma).
     pub color: Option<[u8; 3]>,
     pub text: String,
+    /// El mensaje con emotes (vacío = solo `text`).
+    pub parts: Vec<crate::emotes::Part>,
 }
 
 /// Tipo de evento (follow, suscripción…): cada uno con su icono y color en el panel Eventos.
@@ -306,7 +308,7 @@ fn kick_realtime(channel: u64) -> Option<(String, String)> {
     Some((c["credentials"]["app_key"].as_str()?.to_string(), c["credentials"]["cluster"].as_str().unwrap_or("us2").to_string()))
 }
 
-fn kick_ids(slug: &str) -> Result<(u64, u64), String> {
+fn kick_ids(slug: &str) -> Result<(u64, u64, u64), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .timeout_global(Some(Duration::from_secs(10)))
@@ -321,11 +323,11 @@ fn kick_ids(slug: &str) -> Result<(u64, u64), String> {
     let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| "respuesta no válida".to_string())?;
     let room = v["chatroom"]["id"].as_u64().ok_or("sin sala de chat")?;
-    Ok((room, v["id"].as_u64().unwrap_or(0)))
+    Ok((room, v["id"].as_u64().unwrap_or(0), v["user_id"].as_u64().unwrap_or(0)))
 }
 
 fn run_kick(slug: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) -> Result<(), String> {
-    let (room, channel) = kick_ids(slug)?;
+    let (room, channel, kick_user) = kick_ids(slug)?;
     let (key, cluster) = kick_realtime(channel).unwrap_or_else(|| (KICK_KEY.into(), "us2".into()));
     let mut ws = connect(&format!("wss://ws-{cluster}.pusher.com/app/{key}?protocol=7&client=js&version=8.4.0&flash=false"))?;
     for ch in [format!("chatrooms.{room}.v2"), format!("chatrooms.{room}"), format!("chatroom_{room}"), format!("channel.{channel}"), format!("channel_{channel}")] {
@@ -354,6 +356,7 @@ fn run_kick(slug: &str, st: &Mutex<ChatState>, stop: &AtomicBool, n: &Notify) ->
                 user: data["sender"]["username"].as_str().unwrap_or("?").to_string(),
                 color: data["sender"]["identity"]["color"].as_str().and_then(hex_color),
                 text: kick_text(data["content"].as_str().unwrap_or("")),
+                parts: crate::emotes::third_party(crate::emotes::kick_parts(data["content"].as_str().unwrap_or("")), Some(&format!("k:{kick_user}"))),
             };
             st.lock().push(m);
             n();
@@ -434,7 +437,10 @@ fn twitch_line(line: &str) -> (Option<ChatMsg>, Option<ChatEvent>) {
                 e.message = text.clone();
                 e
             });
-            (Some(ChatMsg { platform: t, user, color: tags.get("color").and_then(|c| hex_color(c)), text }), ev)
+            let parts = crate::emotes::twitch_parts(&text, tags.get("emotes").copied().unwrap_or(""));
+            let room = tags.get("room-id").map(|r| format!("t:{r}"));
+            let parts = crate::emotes::third_party(parts, room.as_deref());
+            (Some(ChatMsg { platform: t, user, color: tags.get("color").and_then(|c| hex_color(c)), text, parts }), ev)
         }
         "USERNOTICE" => {
             let months = tag("msg-param-cumulative-months");
@@ -589,7 +595,7 @@ fn yt_item(item: &serde_json::Value) -> (Option<ChatMsg>, Option<ChatEvent>) {
     } else {
         None
     };
-    let msg = |text: String| (!user.is_empty() && !text.is_empty()).then(|| ChatMsg { platform: Platform::YouTube, user: user.clone(), color, text });
+    let msg = |text: String| (!user.is_empty() && !text.is_empty()).then(|| ChatMsg { platform: Platform::YouTube, user: user.clone(), color, parts: crate::emotes::third_party(vec![crate::emotes::Part::Text(text.clone())], None), text });
     match kind {
         "liveChatTextMessageRenderer" => (msg(text), None),
         "liveChatPaidMessageRenderer" | "liveChatPaidStickerRenderer" => {

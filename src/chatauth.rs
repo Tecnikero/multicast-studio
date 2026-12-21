@@ -268,7 +268,8 @@ impl Auth {
         for attempt in 0..2 {
             let Some(t) = self.0.lock().s.twitch.clone() else { return Err("no has iniciado sesión en Twitch".into()) };
             let key = format!("t:{channel}");
-            let bid = match self.0.lock().ids.get(&key).cloned() {
+            let cached = self.0.lock().ids.get(&key).cloned();
+            let bid = match cached {
                 Some(b) => b,
                 None => {
                     let (st, u) = twitch_get(cid, &t.access, &format!("https://api.twitch.tv/helix/users?login={}", enc(channel)))?;
@@ -416,7 +417,8 @@ impl Auth {
 
     fn kick_send(&self, apps: &ChatApps, channel: &str, text: &str) -> Result<(), String> {
         let key = format!("k:{channel}");
-        let bid = match self.0.lock().ids.get(&key).cloned() {
+        let cached = self.0.lock().ids.get(&key).cloned();
+        let bid = match cached {
             Some(b) => b,
             None => {
                 let mut r = agent()
@@ -567,6 +569,24 @@ fn urldecode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Enviar a Kick con el canal sin cachear dejaba el cerrojo tomado y se colgaba la app entera.
+    /// Sin sesión, debe responder con un error en vez de quedarse bloqueado. Necesita red.
+    #[test]
+    #[ignore]
+    fn kick_send_does_not_deadlock() {
+        let a = Auth(Arc::new(Mutex::new(Inner::default())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a2 = a.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(a2.kick_send(&ChatApps::default(), "xqc", "hola"));
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("kick_send se quedó bloqueado");
+        println!("resultado: {r:?}");
+        // la interfaz debe poder tomar el cerrojo
+        assert!(a.0.try_lock().is_some());
+        assert!(r.is_err());
+    }
 
     #[test]
     fn helpers() {

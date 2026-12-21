@@ -10,6 +10,7 @@ mod config;
 mod diag;
 mod docks;
 mod dxgicap;
+mod emotes;
 mod gpu;
 mod chatauth;
 mod tiktok;

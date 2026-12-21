@@ -181,7 +181,7 @@ fn handle(method: &str, payload: &[u8]) -> (Option<ChatMsg>, Option<ChatEvent>) 
         "WebcastChatMessage" => {
             let text = f_str(&f, 3);
             let user = user_name(f_bytes(&f, 2));
-            ((!text.is_empty()).then_some(ChatMsg { platform: Platform::TikTok, user, color: None, text }), None)
+            ((!text.is_empty()).then_some(ChatMsg { platform: Platform::TikTok, user, color: None, parts: Vec::new(), text }), None)
         }
         "WebcastGiftMessage" => {
             // los regalos en racha llegan muchas veces: solo cuenta el último (repeat_end=1)

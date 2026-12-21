@@ -203,6 +203,7 @@ pub struct App {
     chat_input: String,
     /// None = todas las plataformas con sesión
     chat_target: Option<crate::chat::Platform>,
+    emote_cache: crate::emotes::Cache,
     /// Motor gráfico y desde cuándo dibuja (a los 5 s se da por bueno, ver gpu.rs).
     gpu_check: Option<(std::time::Instant, eframe::wgpu::Backend)>,
     accounts_open: bool,
@@ -338,6 +339,7 @@ impl App {
             chat_auth: crate::chatauth::Auth::load(),
             chat_input: String::new(),
             chat_target: None,
+            emote_cache: Default::default(),
             gpu_check: Some((std::time::Instant::now(), rs.adapter.get_info().backend)),
             accounts_open: false,
             mixer,
@@ -3446,6 +3448,14 @@ impl App {
                         }
                     });
                     ui.separator();
+                    {
+                        let mut e = shared.lock().cfg.chat_emotes;
+                        if ui.checkbox(&mut e, "Emotes (Twitch, Kick, BetterTTV, FFZ, 7TV)").on_hover_text("Muestra los emotes como imagen. Apágalo si prefieres solo texto.").changed() {
+                            shared.lock().cfg.chat_emotes = e;
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
                     if ui.button("Vaciar el chat").clicked() {
                         clear = true;
                         ui.close();
@@ -3470,7 +3480,10 @@ impl App {
             });
             return;
         }
+        let show_emotes = self.shared.lock().cfg.chat_emotes;
+        crate::emotes::ENABLED.store(show_emotes, std::sync::atomic::Ordering::Relaxed);
         let Some(chat) = &self.chat else { return };
+        let cache = &mut self.emote_cache;
         let st = chat.state.lock();
         egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).max_height((ui.available_height() - 34.0).max(40.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -3480,7 +3493,31 @@ impl App {
                     platform_badge(ui, m.platform, true);
                     let col = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(ACCENT);
                     ui.label(egui::RichText::new(&m.user).strong().color(col));
-                    ui.label(&m.text);
+                    if !show_emotes || m.parts.is_empty() {
+                        ui.label(&m.text);
+                    } else {
+                        for p in &m.parts {
+                            match p {
+                                crate::emotes::Part::Text(t) => {
+                                    // palabra a palabra para que el texto se parta bien entre emotes
+                                    for w in t.split_whitespace() {
+                                        ui.label(w);
+                                    }
+                                }
+                                crate::emotes::Part::Emote { name, url } => match cache.get(ui.ctx(), url) {
+                                    crate::emotes::Img::Ready(tex) => {
+                                        let [w, h] = tex.resolution();
+                                        let hh = 24.0;
+                                        let size = egui::vec2(w as f32 * hh / h.max(1) as f32, hh);
+                                        ui.add(egui::Image::new((tex.id(), size))).on_hover_text(name.as_str());
+                                    }
+                                    _ => {
+                                        ui.label(egui::RichText::new(name.as_str()).color(MUTED));
+                                    }
+                                },
+                            }
+                        }
+                    }
                 });
             }
         });

@@ -429,6 +429,8 @@ pub struct Config {
     pub audio: AudioConfig,
     pub layout: LayoutCfg,
     pub chat: ChatCfg,
+    /// Emotes en el chat (Twitch, Kick, BetterTTV, FFZ, 7TV).
+    pub chat_emotes: bool,
     /// Apps de desarrollador para escribir en el chat (Twitch, Kick).
     pub chat_apps: ChatApps,
     pub hotkeys: Vec<Hotkey>,
@@ -667,6 +669,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             layout: LayoutCfg::default(),
             chat: ChatCfg::default(),
+            chat_emotes: true,
             chat_apps: ChatApps::default(),
             hotkeys: Vec::new(),
         }
