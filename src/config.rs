@@ -681,6 +681,10 @@ impl Config {
         if let Ok(dir) = std::env::var("MCS_CONFIG_DIR") {
             return PathBuf::from(dir).join("config.json");
         }
+        // las pruebas nunca tocan el perfil real (config, sesiones del chat, registro…)
+        #[cfg(test)]
+        return std::env::temp_dir().join("mcs-pruebas").join("config.json");
+        #[allow(unreachable_code)]
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("MultiCastStudio").join("config.json")
     }
 

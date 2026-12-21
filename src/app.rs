@@ -3570,6 +3570,20 @@ impl App {
             }
             send |= ui.add_enabled(!logged.is_empty() && !self.chat_input.trim().is_empty(), egui::Button::new("Enviar")).clicked();
         });
+        // pruebas: MCS_AUTOENVIO=s envía «prueba N» cada 3 s a partir de s segundos (5 veces)
+        if let Some(start) = std::env::var("MCS_AUTOENVIO").ok().and_then(|v| v.parse::<f32>().ok()) {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+            let n = N.load(std::sync::atomic::Ordering::Relaxed);
+            if n < 5 && t > start + n as f32 * 3.0 {
+                N.store(n + 1, std::sync::atomic::Ordering::Relaxed);
+                self.chat_input = format!("prueba {}", n + 1);
+                send = true;
+                crate::output::log_to_file(&format!("[PRUEBA] envío automático {}", n + 1));
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if send && !self.chat_input.trim().is_empty() {
             let to = self.chat_target.map(|p| vec![p]).unwrap_or(logged);
             let (apps, chans) = {
@@ -3851,6 +3865,7 @@ impl eframe::App for App {
                 && let RawWindowHandle::Win32(w) = h.as_raw()
             {
                 crate::compositor::MAIN_HWND.store(w.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+                crate::hangdump::HWND_MAIN.store(w.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
             }
         }
         {

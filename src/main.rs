@@ -12,6 +12,7 @@ mod docks;
 mod dxgicap;
 mod emotes;
 mod gpu;
+mod hangdump;
 mod chatauth;
 mod tiktok;
 mod wgccap;
@@ -113,6 +114,8 @@ fn main() -> eframe::Result {
     // el instalador espera a que no exista este mutex para no reemplazar el ejecutable en uso
     let _app_mutex = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("MultiCastStudioApp")) };
     diag::name_thread("interfaz");
+    hangdump::MAIN_TID.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as isize, std::sync::atomic::Ordering::Relaxed);
+    hangdump::start();
     if diag::legacy() {
         output::log_to_file("[DIAGNÓSTICO] MCS_PERF_LEGACY=1: optimizaciones de rendimiento desactivadas (comparación A/B)");
     }

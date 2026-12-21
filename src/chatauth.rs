@@ -643,6 +643,33 @@ mod tests {
         }
     }
 
+    /// Con sesión de Twitch y Kick, escribir (warm) y enviar a las dos no deben dejar el cerrojo
+    /// tomado: la interfaz lo pide en cada fotograma. Necesita red (los tokens son falsos).
+    #[test]
+    #[ignore]
+    fn warm_and_send_never_block_the_ui() {
+        let a = Auth(Arc::new(Mutex::new(Inner::default())));
+        let tok = |l: &str| Some(Token { access: "x".into(), refresh: "x".into(), user_id: "1".into(), login: l.into() });
+        a.0.lock().s.twitch = tok("prueba");
+        a.0.lock().s.kick = tok("prueba");
+        let chans = ChatCfg { twitch: "xqc".into(), kick: "xqc".into(), ..Default::default() };
+        a.warm(chans.clone());
+        a.send(vec![Platform::Twitch, Platform::Kick], ChatApps::default(), chans, "hola".into(), Arc::new(|| {}));
+        // como la interfaz: pedir el cerrojo muchas veces mientras trabajan los hilos
+        let t = Instant::now();
+        let mut worst = std::time::Duration::ZERO;
+        while t.elapsed() < std::time::Duration::from_secs(8) {
+            let t0 = Instant::now();
+            let g = a.0.try_lock_for(std::time::Duration::from_secs(3));
+            assert!(g.is_some(), "la interfaz se quedaría colgada: el cerrojo no se suelta");
+            drop(g);
+            worst = worst.max(t0.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        println!("espera máxima del cerrojo: {} ms · resultado: {:?}", worst.as_millis(), a.0.lock().last.as_ref().map(|l| l.0.clone()));
+        assert!(worst < std::time::Duration::from_millis(50), "la interfaz se trabaría {} ms", worst.as_millis());
+    }
+
     #[test]
     #[ignore]
     fn kick_send_does_not_deadlock() {
