@@ -160,7 +160,8 @@ unsafe fn symbol(proc: HANDLE, addr: u64) -> String {
             String::new()
         };
         let base = SymGetModuleBase64(proc, addr);
-        if name.is_empty() { format!("{addr:#x} (módulo {base:#x} +{:#x})", addr - base) } else { format!("{name}{src}") }
+        // siempre el desplazamiento en el módulo: con el .pdb de esa versión se puede resolver después
+        if name.is_empty() { format!("+{:#x}", addr - base) } else { format!("{name}{src} [+{:#x}]", addr - base) }
     }
 }
 

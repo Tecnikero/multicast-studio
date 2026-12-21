@@ -241,7 +241,8 @@ pub struct Cache {
 impl Cache {
     pub fn get(&mut self, ctx: &egui::Context, url: &str) -> &Img {
         // pasar a texturas lo descargado
-        for (u, img) in self.done.lock().drain(..) {
+        let ready = std::mem::take(&mut *self.done.lock());
+        for (u, img) in ready {
             let v = match img {
                 Some(i) => Img::Ready(ctx.load_texture(format!("emote:{u}"), i, egui::TextureOptions::LINEAR)),
                 None => Img::Failed,

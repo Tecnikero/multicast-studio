@@ -534,8 +534,9 @@ impl Auth {
                     let _ = r.body_mut().read_to_string();
                 }
             }
+            let tw = me.0.lock().s.twitch.clone();
             if !chans.twitch.is_empty()
-                && let Some(t) = me.0.lock().s.twitch.clone()
+                && let Some(t) = tw
             {
                 let key = format!("t:{}", chans.twitch);
                 let cached = me.0.lock().ids.contains_key(&key);

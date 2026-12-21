@@ -208,6 +208,8 @@ pub struct App {
     /// Motor gráfico y desde cuándo dibuja (a los 5 s se da por bueno, ver gpu.rs).
     gpu_check: Option<(std::time::Instant, eframe::wgpu::Backend)>,
     accounts_open: bool,
+    /// Mensajes del chat para dibujar: (versión, copia).
+    chat_view: (u64, Arc<Vec<crate::chat::ChatMsg>>),
     pub mixer: Arc<Mixer>,
     meters: HashMap<u64, [f32; 2]>,
     master_meter: [f32; 2],
@@ -344,6 +346,7 @@ impl App {
             emote_cache: Default::default(),
             gpu_check: Some((std::time::Instant::now(), rs.adapter.get_info().backend)),
             accounts_open: false,
+            chat_view: (u64::MAX, Arc::new(Vec::new())),
             mixer,
             meters: HashMap::new(),
             master_meter: [0.0; 2],
@@ -3486,10 +3489,17 @@ impl App {
         crate::emotes::ENABLED.store(show_emotes, std::sync::atomic::Ordering::Relaxed);
         let Some(chat) = &self.chat else { return };
         let cache = &mut self.emote_cache;
-        let st = chat.state.lock();
+        // copia de los mensajes (solo cuando cambian); el cerrojo no se tiene mientras se dibuja
+        {
+            let st = chat.state.lock();
+            if self.chat_view.0 != st.version || self.chat_view.1.is_empty() != st.msgs.is_empty() {
+                self.chat_view = (st.version, Arc::new(st.msgs.iter().cloned().collect()));
+            }
+        }
+        let msgs = self.chat_view.1.clone();
         egui::ScrollArea::vertical().id_salt("chat_scroll").stick_to_bottom(true).auto_shrink([false, false]).max_height((ui.available_height() - 34.0).max(40.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            for m in &st.msgs {
+            for m in msgs.iter() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     platform_badge(ui, m.platform, true);
@@ -3523,7 +3533,6 @@ impl App {
                 });
             }
         });
-        drop(st);
         self.chat_send_bar(ui);
     }
 
@@ -3593,18 +3602,25 @@ impl App {
             let c = ui.ctx().clone();
             let text = std::mem::take(&mut self.chat_input).trim().to_string();
             // se ve al momento en el chat; cuando la plataforma lo devuelve no se repite
+            // (nada de otros cerrojos con el del chat tomado: así no se pueden esperar entre sí)
+            let own: Vec<crate::chat::ChatMsg> = to
+                .iter()
+                .filter_map(|p| {
+                    let user = self.chat_auth.logged(*p)?;
+                    let parts = crate::emotes::third_party(vec![crate::emotes::Part::Text(text.clone())], None);
+                    Some(crate::chat::ChatMsg { platform: *p, user, color: None, text: text.clone(), parts })
+                })
+                .collect();
             if let Some(chat) = &self.chat {
                 let mut st = chat.state.lock();
-                for p in &to {
-                    if let Some(user) = self.chat_auth.logged(*p) {
-                        let parts = crate::emotes::third_party(vec![crate::emotes::Part::Text(text.clone())], None);
-                        st.push_own(crate::chat::ChatMsg { platform: *p, user, color: None, text: text.clone(), parts });
-                    }
+                for m in own {
+                    st.push_own(m);
                 }
             }
             self.chat_auth.send(to, apps, chans, text, Arc::new(move || c.request_repaint()));
         }
-        if let Some((msg, ok, t)) = self.chat_auth.0.lock().last.clone()
+        let last = self.chat_auth.0.lock().last.clone();
+        if let Some((msg, ok, t)) = last
             && t.elapsed() < std::time::Duration::from_secs(if ok { 3 } else { 10 })
         {
             ui.label(egui::RichText::new(msg).size(10.5).color(if ok { MUTED } else { Color32::from_rgb(230, 110, 110) }));
@@ -4238,7 +4254,8 @@ fn account_row(ui: &mut egui::Ui, p: crate::chat::Platform, auth: &crate::chatau
             ui.label(egui::RichText::new(e).color(Color32::from_rgb(230, 110, 110)).size(11.0));
         }
     }
-    if let Some((msg, ok, t)) = auth.0.lock().last.clone()
+    let last = auth.0.lock().last.clone();
+    if let Some((msg, ok, t)) = last
         && t.elapsed() < std::time::Duration::from_secs(8)
         && msg.starts_with(p.name())
     {
