@@ -1,3 +1,29 @@
+# MultiCast Studio 0.2.0-beta.7 (beta cerrada)
+
+## Nuevo
+- **Deshacer y rehacer** (Ctrl+Z / Ctrl+Y) en escenas y fuentes: también recupera lo borrado.
+- **Menú de clic derecho** en fuentes (en la lista y en la vista previa) y en escenas: duplicar,
+  copiar a otra escena, ajustar, centrar, voltear, bloquear, ocultar, eliminar…
+- **Grabar siempre que emita** (Ajustes → Grabación): la grabación empieza y termina con el directo.
+- **Solo vista previa** (F11): esconde los paneles para ver la escena en grande.
+- Tamaño de letra del chat, en Chat → Opciones.
+- Si un dispositivo de audio se desconecta, se reconecta solo al volver. También sigue al
+  dispositivo predeterminado de Windows si lo cambias.
+- Lista de fuentes más clara: iconos de ojo y candado, y nombres más largos.
+
+## Corregido
+- La barra de **tamaño de la interfaz** se movía al arrastrarla: ahora el tamaño se aplica al
+  soltar, y hay botones − y +.
+- Mover un divisor entre paneles con poco espacio podía cerrar la app.
+- Guardar cambios o añadir un vídeo podía dar un tirón en el directo.
+- Un error temporal de Kick o Twitch cerraba tu sesión.
+- Tras varios cortes, el chat tardaba un minuto en volver a conectarse.
+- Nombres oscuros del chat que no se leían.
+
+## Rendimiento
+- Menos uso de CPU en reposo y en directo: la captura va al ritmo del lienzo y los widgets
+  vacíos ya no se copian en cada fotograma.
+
 # MultiCast Studio 0.2.0-beta.6 (beta cerrada)
 
 ## Nuevo
